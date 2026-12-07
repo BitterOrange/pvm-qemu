@@ -146,9 +146,15 @@ jobs:
     needs: source
     runs-on: windows-2025
     timeout-minutes: 150
+    # The runner's own MSYS2 (C:\msys64), brought up to date with pacman
+    # first; only GitHub-owned actions are allowed in this repository.
+    env:
+      MSYSTEM: UCRT64
+      CHERE_INVOKING: "1"
+      MSYS2_PATH_TYPE: minimal
     defaults:
       run:
-        shell: msys2 {0}
+        shell: C:\msys64\usr\bin\bash.exe --login -eo pipefail {0}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -157,13 +163,14 @@ jobs:
         with:
           name: upstream
           path: upstream
-      # A fresh MSYS2 installed by the action rather than the runner's copy,
-      # so the build starts from the current, signed packages.
-      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
-        with:
-          msystem: UCRT64
-          release: true
-          update: true
+      # The first run may update pacman and the runtime and stop; the
+      # second updates the rest.
+      - name: Update MSYS2
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\bash.exe --login -c 'pacman -Syuu --noconfirm --noprogressbar'
+          C:\msys64\usr\bin\bash.exe --login -c 'pacman -Syuu --noconfirm --noprogressbar'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build
         run: script/ci/windows-build.sh "$TAG" upstream out
       - name: Archives
