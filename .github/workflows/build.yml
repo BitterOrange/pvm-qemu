@@ -36,6 +36,11 @@ jobs:
           echo "QEMU $QEMU_VERSION, patches: ${PATCHES:-none}"
       - name: Download and verify the upstream tarball
         run: script/verify-upstream.sh "$TAG" upstream
+      - name: Download and verify the virglrenderer archive
+        run: |
+          . script/lib.sh
+          load_release "$TAG"
+          if [ -n "$VIRGL_VERSION" ]; then script/verify-virglrenderer.sh "$TAG" upstream; fi
       - name: Tamper tests
         run: script/test-verify.sh "$TAG" upstream
       - name: Source asset
@@ -137,10 +142,19 @@ jobs:
           path: release/
           if-no-files-found: error
 
-  windows-cross:
+  windows-amd64:
     needs: source
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    runs-on: windows-2025
+    timeout-minutes: 150
+    # The runner's own MSYS2 (C:\msys64), brought up to date with pacman
+    # first; only GitHub-owned actions are allowed in this repository.
+    env:
+      MSYSTEM: UCRT64
+      CHERE_INVOKING: "1"
+      MSYS2_PATH_TYPE: minimal
+    defaults:
+      run:
+        shell: C:\msys64\usr\bin\bash.exe --login -eo pipefail {0}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -149,20 +163,16 @@ jobs:
         with:
           name: upstream
           path: upstream
-      - name: Build the cross container from the QEMU tarball
+      # The first run may update pacman and the runtime and stop; the
+      # second updates the rest.
+      - name: Update MSYS2
+        shell: pwsh
         run: |
-          . script/lib.sh && load_release "$TAG"
-          script/verify-upstream.sh --offline "$TAG" upstream
-          mkdir -p "$RUNNER_TEMP/docker"
-          tar -xJf "upstream/qemu-$QEMU_VERSION.tar.xz" -C "$RUNNER_TEMP/docker" "qemu-$QEMU_VERSION/tests/docker/dockerfiles/fedora-win64-cross.docker"
-          dir="$RUNNER_TEMP/docker/qemu-$QEMU_VERSION/tests/docker/dockerfiles"
-          docker build -t pvmq-win64-cross -f "$dir/fedora-win64-cross.docker" "$dir"
-          echo "CONTAINER_IMAGE=fedora-win64-cross.docker@$(docker image inspect --format '{{.Id}}' pvmq-win64-cross)" >> "$GITHUB_ENV"
-      - name: Cross-build
-        run: |
-          mkdir out
-          docker run --rm -v "$PWD:/w" -w /w -e CONTAINER_IMAGE -e GITHUB_RUN_ID -e GITHUB_SHA pvmq-win64-cross \
-            bash -c 'script/ci/windows-build.sh "$0" upstream out; s=$?; chown -R '"$(id -u):$(id -g)"' out; exit $s' "$TAG"
+          C:\msys64\usr\bin\bash.exe --login -c 'pacman -Syuu --noconfirm --noprogressbar'
+          C:\msys64\usr\bin\bash.exe --login -c 'pacman -Syuu --noconfirm --noprogressbar'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build
+        run: script/ci/windows-build.sh "$TAG" upstream out
       - name: Archives
         run: |
           . script/lib.sh
@@ -170,7 +180,8 @@ jobs:
           export SOURCE_DATE_EPOCH
           mkdir release
           python3 script/mktar.py --root out/tree --entry x86_64 --gzip --out "release/$(host_asset "$TAG" windows-amd64)"
-          python3 script/mktar.py --root out/deps --entry "$(basename "$(deps_asset "$TAG" windows-amd64)" .tar)" --out "release/$(deps_asset "$TAG" windows-amd64)"
+          python3 script/mktar.py --root out/deps-source --entry "$(basename "$(deps_asset "$TAG" windows-amd64)" .tar)" --out "release/$(deps_asset "$TAG" windows-amd64)"
+          script/split-asset.sh "release/$(deps_asset "$TAG" windows-amd64)"
           ls -l release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -179,7 +190,7 @@ jobs:
           if-no-files-found: error
 
   windows-smoke:
-    needs: windows-cross
+    needs: windows-amd64
     runs-on: windows-2025
     timeout-minutes: 30
     steps:

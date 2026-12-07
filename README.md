@@ -22,23 +22,29 @@ Each tag has a release file, `releases/<tag>.env`:
 QEMU_VERSION=11.1.3
 QEMU_SHA256=<sha256 of qemu-11.1.3.tar.xz>
 PATCHES=
+VIRGL_VERSION=1.3.0
+VIRGL_COMMIT=<commit of the virglrenderer 1.3.0 tag>
+VIRGL_SHA256=<sha256 of virglrenderer-1.3.0.tar.bz2>
+VIRGL_PATCHES=0001-....patch 0002-....patch
 ```
 
 `PATCHES` lists files in `patches/<tag>/`, applied in order. Every patch must be a commit that is already in upstream QEMU, named in an `Upstream: <commit>` line. Tags and releases are never moved or deleted.
+
+The `VIRGL_*` lines are only in releases whose Windows build bundles virglrenderer for virtio-gpu 3D. `VIRGL_PATCHES` lists files in `patches/<tag>/virglrenderer/`. They are the one exception to the upstream-only rule: virglrenderer patches may wait for review upstream, so each names its merge request or says `Upstream: pending`, and each is dropped once a virglrenderer release has it. They are public here, listed with their digests in every build's `pvm-qemu.json`, and published in the deps-source asset.
 
 ## What a build is
 
 `.github/workflows/build.yml` makes every build. For each tag:
 
-1. **Source.** The tarball and its signature come from download.qemu.org. The tarball must carry a valid signature from QEMU's release key, whose fingerprint is pinned in `keys/FINGERPRINT`, and match the SHA-256 in the release file (`script/verify-upstream.sh`). Tamper tests prove the checks refuse a changed byte, a signature by another key, another key file and a wrong digest, and that a patch with mismatched context does not apply (`script/test-verify.sh`). Patches apply with no fuzz.
+1. **Source.** The QEMU tarball and its signature come from download.qemu.org. The tarball must carry a valid signature from QEMU's release key, whose fingerprint is pinned in `keys/FINGERPRINT`, and match the SHA-256 in the release file (`script/verify-upstream.sh`). Tamper tests prove the checks refuse a changed byte, a signature by another key, another key file and a wrong digest, and that a patch with mismatched context does not apply (`script/test-verify.sh`). Patches apply with no fuzz. virglrenderer publishes no signed tarballs, so its release archive from gitlab.freedesktop.org must match both the SHA-256 and the tag commit in the release file (`script/verify-virglrenderer.sh`; git records the commit in the archive). MSYS2 pins the same archive by the same digest.
 2. **Build.** `script/build.sh` holds the configure flags. Each build has one system emulator and `qemu-img`, headless, with user networking, and with every optional library feature pvm does not use disabled explicitly.
    - **macOS** builds on macos-15 against Homebrew's glib, pixman and libslirp. `script/pack-darwin.sh` copies those dylibs into `lib/`, rewrites their paths to `@executable_path/../lib`, and signs everything ad hoc. `qemu-system-aarch64` is signed last with only the `com.apple.security.hypervisor` entitlement, which HVF requires.
    - **Linux** builds in a digest-pinned ubuntu:24.04 container. `script/pack-linux.sh` ships the shared library closure including the ELF loader, and runs the executables through it from small sh wrappers, so the build does not depend on the host's libraries. As root on the runner host, `script/probe-linux.sh` starts a copy at another path with every system QEMU directory hidden, and proves it fails once its own firmware is removed. It also starts in debian:12 and fedora:45.
-   - **Windows** cross-builds with mingw-w64 in the Fedora container that the QEMU tarball itself defines (`tests/docker/dockerfiles/fedora-win64-cross.docker`). `script/pack-windows.sh` ships every DLL from the mingw sysroot that the executables load. A Windows runner then runs the smoke test.
+   - **Windows** builds natively on windows-2025 in the runner's MSYS2 UCRT64 environment, first brought up to date with pacman, against MSYS2's signed packages. With `VIRGL_*` in the release file it first builds the pinned virglrenderer with its patches (`script/ci/windows-virglrenderer.sh`) and enables OpenGL and virglrenderer, using MSYS2's libepoxy and ANGLE, which runs OpenGL ES on Direct3D 11. `script/pack-windows.sh` ships every DLL the executables load, and ANGLE's `libEGL.dll` and `libGLESv2.dll`, which libepoxy opens at run time. A separate Windows runner then runs the smoke test on the archive.
 3. **Checks.** Before anything is archived, these must pass:
    - `script/check-closure.sh` fails if any shipped binary loads a library that is neither shipped nor part of the OS.
    - `script/finish-tree.py` refuses symlinks and missing files, and refuses any shipped library not listed with its package and license.
-   - `script/smoke.py` checks `SHA256SUMS`, the version, and the accelerators, devices, netdevs and objects pvm uses. It checks that virtio-9p is present exactly where the build declares it. It runs `qemu-img convert -B` and `-b`, then starts QEMU paused under TCG with pvm's own command line, once with a user netdev and once with a stream netdev as in a cluster. Over QMP it adds a host forward, hot-plugs a NIC, and quits.
+   - `script/smoke.py` checks `SHA256SUMS`, the version, and the accelerators, devices, netdevs and objects pvm uses. It checks that virtio-9p is present exactly where the build declares it. It runs `qemu-img convert -B` and `-b`, then starts QEMU paused under TCG with pvm's own command line, once with a user netdev and once with a stream netdev as in a cluster. Over QMP it adds a host forward, hot-plugs a NIC, and quits. Where the build declares virgl, it also starts QEMU with `virtio-vga-gl` on the `egl-headless` display, which loads ANGLE.
 4. **Release.** `release.yml` runs only on a tag, on GitHub-hosted runners. Publishing waits for approval of the `release` environment. Then it writes `SHA256SUMS` over all assets, attests every asset with `actions/attest-build-provenance`, creates a draft release, and publishes it.
 
 ## Archive layout
@@ -69,6 +75,7 @@ These come from QEMU or the host, not from how the builds are made. The weilnetz
 - **No RAM snapshots under WHPX.** QEMU's WHPX backend adds a migration blocker to every VM ("missing dirty memory tracking support"), in every release so far, so migration and pvm's RAM snapshots fail on native Windows. HVF, KVM and TCG are not affected.
 - **No AVX in WHPX guests yet.** pvm boots WHPX guests with `noxsave` (see pvm's roadmap), but CPUID still lists AVX and AVX2, so programs that check only CPUID and then use AVX die with SIGILL. The XSAVE fixes in QEMU 11.2 are meant to lift this.
 - **No virtio-9p on Windows.** QEMU supports VirtFS only on Linux, macOS and FreeBSD hosts, so the Windows build has none and its manifest declares so.
+- **virtio-gpu 3D on Windows needs a Direct3D 11 GPU.** ANGLE gives virglrenderer OpenGL ES 3.1. ANGLE's Direct3D 11 back end has no sRGB write control, so Mesa in the guest reports OpenGL 2.1 (with uniform buffers and conditional rendering) unless an application asks for more through `MESA_GL_VERSION_OVERRIDE`.
 - **Balloon messages on Windows.** With free-page reporting on, QEMU logs `ram_block_discard_shared_range: MADVISE not available` for every page range the guest reports, because Windows has no matching call; the memory is not returned to the host.
 
 ## Verifying a download
@@ -88,7 +95,7 @@ pvm does not need `gh` on your machine for builds it pins: pvm's own CI has chec
 QEMU is licensed under the GNU GPL version 2, and the bundled libraries under their own licenses, listed in each archive's `doc/THIRD-PARTY.txt` with their texts in `doc/licenses/`. Every release publishes the complete corresponding source next to the binaries:
 
 - `pvm-qemu-<tag>-source.tar.gz` holds the upstream QEMU tarball and its signature, the patches, this repository at the tag (build scripts and configure flags), and `BUILD.md`.
-- `pvm-qemu-<tag>-<host>-deps-source.tar` holds the source of every library in that host's archive, as published by the distribution it came from: Ubuntu source packages, Homebrew formulae and their source, or Fedora source RPMs.
+- `pvm-qemu-<tag>-<host>-deps-source.tar` holds the source of every library in that host's archive, as published by the distribution it came from: Ubuntu source packages, Homebrew formulae and their source, or MSYS2 source packages with their signatures. For a bundled virglrenderer it holds the release archive and the patches. GitHub limits an asset to 2 GiB, and the Windows one holds ANGLE's source with its Chromium dependencies, so it is published in 1 GiB parts (`.part00`, `.part01`, ...): `cat pvm-qemu-<tag>-windows-amd64-deps-source.tar.part* > pvm-qemu-<tag>-windows-amd64-deps-source.tar` restores it.
 
 Releases are never deleted. Source assets stay as long as any binary of the tag is offered or pinned by a pvm release, and for at least three years after.
 
@@ -123,7 +130,7 @@ Neither job can test an exit route, since there is no VPS to route through.
 
 ## Making a release
 
-1. Add `releases/<tag>.env` (and `patches/<tag>/` if any) in a pull request. CI builds every host from it and keeps the archives as workflow artifacts.
+1. Add `releases/<tag>.env` (and `patches/<tag>/`, `patches/<tag>/virglrenderer/` if any) in a pull request. CI builds every host from it and keeps the archives as workflow artifacts.
 2. Run `script/validate.sh` with those artifacts on real HVF, KVM and WHPX hosts.
 3. After merging, push the tag on the merge commit: `git tag -a 11.1.3-pvm1 -m "QEMU 11.1.3, build 1" && git push origin 11.1.3-pvm1`.
 4. Approve the `release` environment when `release.yml` asks. The release is published once every asset is attested.

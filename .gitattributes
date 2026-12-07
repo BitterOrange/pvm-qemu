@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.asc text eol=lf
+# Patches keep the blank context lines (a single space) that diff writes.
+patches/** -whitespace

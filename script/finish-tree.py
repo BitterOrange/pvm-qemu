@@ -32,19 +32,19 @@ HOSTS = {
         "arch": "aarch64", "target": "aarch64-softmmu",
         "system": "bin/qemu-system-aarch64", "system_exec": "bin/qemu-system-aarch64",
         "img": "bin/qemu-img", "firmware_dir": "share/qemu",
-        "firmware": "edk2-aarch64-code.fd", "accels": ["hvf", "tcg"], "virtio_9p": True,
+        "firmware": "edk2-aarch64-code.fd", "accels": ["hvf", "tcg"], "virtio_9p": True, "virgl": False,
     },
     "linux-amd64": {
         "arch": "x86_64", "target": "x86_64-softmmu",
         "system": "bin/qemu-system-x86_64", "system_exec": "bin/qemu-system-x86_64.real",
         "img": "bin/qemu-img", "firmware_dir": "share/qemu",
-        "firmware": "bios-256k.bin", "accels": ["kvm", "tcg"], "virtio_9p": True,
+        "firmware": "bios-256k.bin", "accels": ["kvm", "tcg"], "virtio_9p": True, "virgl": False,
     },
     "windows-amd64": {
         "arch": "x86_64", "target": "x86_64-softmmu",
         "system": "bin/qemu-system-x86_64.exe", "system_exec": "bin/qemu-system-x86_64.exe",
         "img": "bin/qemu-img.exe", "firmware_dir": "bin/share",
-        "firmware": "bios-256k.bin", "accels": ["whpx", "tcg"], "virtio_9p": False,
+        "firmware": "bios-256k.bin", "accels": ["whpx", "tcg"], "virtio_9p": False, "virgl": True,
     },
 }
 
@@ -136,6 +136,12 @@ def main():
             f"  {source_assets[1]}\n"
             "      the source of every library in doc/THIRD-PARTY.txt\n"
         )
+        if env.get("VIRGL_VERSION"):
+            f.write(
+                "\nThe bundled virglrenderer is built from its release archive with\n"
+                "the patches listed in pvm-qemu.json; both are in the deps-source\n"
+                "asset, and the patches are also in the repository at the tag.\n"
+            )
 
     with open(os.path.join(ROOT, "keys", "FINGERPRINT"), encoding="utf-8") as f:
         fingerprint = f.read().strip()
@@ -146,8 +152,25 @@ def main():
         with open(path, encoding="utf-8") as f:
             m = re.search(r"^Upstream: ([0-9a-f]{40})$", f.read(), re.M)
         patches.append({"file": p, "sha256": sha256(path), "upstream_commit": m.group(1)})
+    virgl = None
+    if env.get("VIRGL_VERSION"):
+        vpatches = []
+        for p in env.get("VIRGL_PATCHES", "").split():
+            path = os.path.join(ROOT, "patches", a.tag, "virglrenderer", p)
+            with open(path, encoding="utf-8") as f:
+                m = re.search(r"^Upstream: (\S+)$", f.read(), re.M)
+            vpatches.append({"file": p, "sha256": sha256(path), "upstream": m.group(1)})
+        virgl = {
+            "version": env["VIRGL_VERSION"],
+            "commit": env["VIRGL_COMMIT"],
+            "archive_sha256": env["VIRGL_SHA256"],
+            "patches": vpatches,
+        }
     with open(a.configure, encoding="utf-8") as f:
         configure = [l.strip() for l in f if l.strip()]
+    declares_virgl = "--enable-virglrenderer" in configure
+    if declares_virgl != (virgl is not None and h["virgl"]):
+        die("the configure arguments, the host and releases/<tag>.env disagree about virglrenderer")
     build_env = {}
     for kv in a.env:
         k, sep, v = kv.partition("=")
@@ -170,10 +193,12 @@ def main():
         "system_exec": h["system_exec"],
         "img": h["img"],
         "firmware_dir": h["firmware_dir"],
-        "declares": {"virtio_9p": h["virtio_9p"], "slirp": True, "accels": h["accels"]},
+        "declares": {"virtio_9p": h["virtio_9p"], "slirp": True, "accels": h["accels"], "virgl": declares_virgl},
         "build_env": build_env,
         "source_assets": source_assets,
     }
+    if declares_virgl:
+        manifest["virglrenderer"] = virgl
     with open(os.path.join(tree, "pvm-qemu.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(manifest, f, indent=2)
         f.write("\n")

@@ -19,6 +19,10 @@ from the archive. The checks, in order:
      where declared, a 9p fsdev), once with a user netdev and once with a
      stream netdev as in a cluster. Over QMP it then adds a host forward
      with hostfwd_add, hot-plugs a NIC onto a root port, and quits.
+  6. Where the manifest declares virgl, the help lists virtio-vga-gl and the
+     egl-headless display, and QEMU starts paused with both (which loads
+     ANGLE and opens an EGL display), answers QMP and quits. Without virgl
+     neither may be present.
 
 TCG is the default accelerator, so this runs on CI machines without
 virtualization. On a real host, --accel hvf|kvm|whpx uses pvm's arguments
@@ -275,6 +279,44 @@ def start_test(m, tree, work, accel, cluster):
                 print(f"--- {name} qemu.log ---\n{f.read()}--- end ---")
 
 
+def gl_start_test(m, tree, work, accel):
+    """Start QEMU paused with virtio-gpu 3D on the egl-headless display."""
+    system = os.path.join(tree, m["system"])
+    fw = os.path.join(tree, m["firmware_dir"])
+    port = free_port()
+    logpath = os.path.join(work, "gl-qemu.log")
+    log = open(logpath, "w")
+    args = ["-machine", "q35", "-L", fw] + accel_args(accel, False) + [
+        "-m", "512", "-smp", "1", "-nodefaults", "-vga", "none",
+        "-display", "egl-headless", "-device", "virtio-vga-gl",
+        "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off", "-S"]
+    proc = subprocess.Popen([system] + args, stdout=log, stderr=subprocess.STDOUT)
+    ok = False
+    try:
+        time.sleep(3)
+        if not check(proc.poll() is None, f"virgl: QEMU with egl-headless and virtio-vga-gl is still running 3 s after start ({accel})"):
+            return
+        q = QMP(f"tcp:{port}", time.time() + 10)
+        status = q.cmd("query-status")
+        check(status.get("status") == "prelaunch", f"virgl: QMP query-status is prelaunch (got {status.get('status')})")
+        try:
+            q.cmd("quit")
+        except (EOFError, OSError):
+            pass
+        proc.wait(timeout=10)
+        ok = check(proc.returncode == 0, f"virgl: QEMU quit cleanly (exit {proc.returncode})")
+    except Exception as e:  # report and fall through to the log
+        check(False, f"virgl: {type(e).__name__}: {e}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        log.close()
+        if not ok:
+            with open(logpath, encoding="utf-8", errors="replace") as f:
+                print(f"--- virgl qemu.log ---\n{f.read()}--- end ---")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("tree")
@@ -335,6 +377,12 @@ def main():
                 "virtio-balloon-pci", "virtio-gpu-pci", "pcie-root-port", "virtio-blk-pci"):
         lists("-device", dev, devices)
     has9p = "virtio-9p-pci-non-transitional" in devices
+    virgl = m["declares"].get("virgl", False)
+    if virgl:
+        lists("-device", "virtio-vga-gl", devices)
+        lists("-display", "egl-headless", words("-display"))
+    else:
+        check("virtio-vga-gl" not in devices, "virtio-vga-gl is absent, as the manifest declares no virgl")
     check(has9p == m["declares"]["virtio_9p"],
           f"virtio-9p is {'present' if has9p else 'absent'}, as the manifest declares")
     lists("-object", "rng-builtin" if WINDOWS else "rng-random", words("-object"))
@@ -358,6 +406,8 @@ def main():
                   f"qemu-img convert {flag} keeps the backing file" + ("" if rc == 0 else f": {out.strip()}"))
         start_test(m, tree, work, a.accel, cluster=False)
         start_test(m, tree, work, a.accel, cluster=True)
+        if virgl:
+            gl_start_test(m, tree, work, a.accel)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
