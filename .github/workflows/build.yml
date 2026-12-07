@@ -36,6 +36,11 @@ jobs:
           echo "QEMU $QEMU_VERSION, patches: ${PATCHES:-none}"
       - name: Download and verify the upstream tarball
         run: script/verify-upstream.sh "$TAG" upstream
+      - name: Download and verify the virglrenderer archive
+        run: |
+          . script/lib.sh
+          load_release "$TAG"
+          if [ -n "$VIRGL_VERSION" ]; then script/verify-virglrenderer.sh "$TAG" upstream; fi
       - name: Tamper tests
         run: script/test-verify.sh "$TAG" upstream
       - name: Source asset
@@ -137,10 +142,13 @@ jobs:
           path: release/
           if-no-files-found: error
 
-  windows-cross:
+  windows-amd64:
     needs: source
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    runs-on: windows-2025
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: msys2 {0}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -149,20 +157,15 @@ jobs:
         with:
           name: upstream
           path: upstream
-      - name: Build the cross container from the QEMU tarball
-        run: |
-          . script/lib.sh && load_release "$TAG"
-          script/verify-upstream.sh --offline "$TAG" upstream
-          mkdir -p "$RUNNER_TEMP/docker"
-          tar -xJf "upstream/qemu-$QEMU_VERSION.tar.xz" -C "$RUNNER_TEMP/docker" "qemu-$QEMU_VERSION/tests/docker/dockerfiles/fedora-win64-cross.docker"
-          dir="$RUNNER_TEMP/docker/qemu-$QEMU_VERSION/tests/docker/dockerfiles"
-          docker build -t pvmq-win64-cross -f "$dir/fedora-win64-cross.docker" "$dir"
-          echo "CONTAINER_IMAGE=fedora-win64-cross.docker@$(docker image inspect --format '{{.Id}}' pvmq-win64-cross)" >> "$GITHUB_ENV"
-      - name: Cross-build
-        run: |
-          mkdir out
-          docker run --rm -v "$PWD:/w" -w /w -e CONTAINER_IMAGE -e GITHUB_RUN_ID -e GITHUB_SHA pvmq-win64-cross \
-            bash -c 'script/ci/windows-build.sh "$0" upstream out; s=$?; chown -R '"$(id -u):$(id -g)"' out; exit $s' "$TAG"
+      # A fresh MSYS2 installed by the action rather than the runner's copy,
+      # so the build starts from the current, signed packages.
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          release: true
+          update: true
+      - name: Build
+        run: script/ci/windows-build.sh "$TAG" upstream out
       - name: Archives
         run: |
           . script/lib.sh
@@ -170,7 +173,8 @@ jobs:
           export SOURCE_DATE_EPOCH
           mkdir release
           python3 script/mktar.py --root out/tree --entry x86_64 --gzip --out "release/$(host_asset "$TAG" windows-amd64)"
-          python3 script/mktar.py --root out/deps --entry "$(basename "$(deps_asset "$TAG" windows-amd64)" .tar)" --out "release/$(deps_asset "$TAG" windows-amd64)"
+          python3 script/mktar.py --root out/deps-source --entry "$(basename "$(deps_asset "$TAG" windows-amd64)" .tar)" --out "release/$(deps_asset "$TAG" windows-amd64)"
+          script/split-asset.sh "release/$(deps_asset "$TAG" windows-amd64)"
           ls -l release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -179,7 +183,7 @@ jobs:
           if-no-files-found: error
 
   windows-smoke:
-    needs: windows-cross
+    needs: windows-amd64
     runs-on: windows-2025
     timeout-minutes: 30
     steps:

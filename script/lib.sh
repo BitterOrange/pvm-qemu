@@ -26,13 +26,16 @@ check_tag() {
 }
 
 # load_release <tag>: reads releases/<tag>.env strictly and sets
-# QEMU_VERSION, QEMU_SHA256 and PATCHES. The file is parsed, not sourced.
+# QEMU_VERSION, QEMU_SHA256 and PATCHES, and for builds that bundle
+# virglrenderer VIRGL_VERSION, VIRGL_COMMIT, VIRGL_SHA256 and VIRGL_PATCHES
+# (empty otherwise). The file is parsed, not sourced.
 load_release() {
   local tag=$1 file key value
   check_tag "$tag"
   file="$PVMQ_ROOT/releases/$tag.env"
   [ -f "$file" ] || die "no release file releases/$tag.env"
   QEMU_VERSION="" QEMU_SHA256="" PATCHES=""
+  VIRGL_VERSION="" VIRGL_COMMIT="" VIRGL_SHA256="" VIRGL_PATCHES=""
   local seen=" "
   while IFS= read -r line || [ -n "$line" ]; do
     line=${line%$'\r'}
@@ -45,6 +48,10 @@ load_release() {
       QEMU_VERSION) QEMU_VERSION=$value ;;
       QEMU_SHA256) QEMU_SHA256=$value ;;
       PATCHES) PATCHES=$value ;;
+      VIRGL_VERSION) VIRGL_VERSION=$value ;;
+      VIRGL_COMMIT) VIRGL_COMMIT=$value ;;
+      VIRGL_SHA256) VIRGL_SHA256=$value ;;
+      VIRGL_PATCHES) VIRGL_PATCHES=$value ;;
       *) die "releases/$tag.env: unknown key $key" ;;
     esac
   done < "$file"
@@ -55,10 +62,20 @@ load_release() {
     [[ "$p" =~ ^[0-9]{4}-[A-Za-z0-9._-]+\.patch$ ]] || die "releases/$tag.env: bad patch name $p"
     [ -f "$PVMQ_ROOT/patches/$tag/$p" ] || die "patch patches/$tag/$p is missing"
   done
-  export QEMU_VERSION QEMU_SHA256 PATCHES
+  if [ -n "$VIRGL_VERSION$VIRGL_COMMIT$VIRGL_SHA256$VIRGL_PATCHES" ]; then
+    [[ "$VIRGL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "releases/$tag.env: VIRGL_VERSION must be a virglrenderer release such as 1.3.0"
+    [[ "$VIRGL_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "releases/$tag.env: VIRGL_COMMIT must be the 40-hex commit of the release tag"
+    [[ "$VIRGL_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "releases/$tag.env: VIRGL_SHA256 must be 64 lowercase hex digits"
+    for p in $VIRGL_PATCHES; do
+      [[ "$p" =~ ^[0-9]{4}-[A-Za-z0-9._-]+\.patch$ ]] || die "releases/$tag.env: bad patch name $p"
+      [ -f "$PVMQ_ROOT/patches/$tag/virglrenderer/$p" ] || die "patch patches/$tag/virglrenderer/$p is missing"
+    done
+  fi
+  export QEMU_VERSION QEMU_SHA256 PATCHES VIRGL_VERSION VIRGL_COMMIT VIRGL_SHA256 VIRGL_PATCHES
 }
 
 # Release asset names.
 host_asset() { echo "pvm-qemu-$1-$2.tar.gz"; }              # <tag> <host>
 deps_asset() { echo "pvm-qemu-$1-$2-deps-source.tar"; }     # <tag> <host>
 source_asset() { echo "pvm-qemu-$1-source.tar.gz"; }        # <tag>
+virgl_archive() { echo "virglrenderer-$1.tar.bz2"; }         # <virglrenderer version>

@@ -1,0 +1,174 @@
+From: pvm-qemu
+Subject: [PATCH] vrend: emulate conditional rendering on GLES hosts
+
+GLES has no conditional rendering, so virgl did not offer it and Mesa in
+the guest stops at GL 2.1. On hosts without it, virgl now reads the query
+result before each draw, clear and blit the condition applies to and skips
+the work when the condition fails; the NO_WAIT modes render when the result
+is not ready yet, as GL allows. Pausing the condition for blits and clears
+that ignore it works as before.
+
+Upstream: pending
+---
+ src/vrend/vrend_renderer.c | 69 ++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 67 insertions(+), 2 deletions(-)
+
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 762d621..642923e 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -402,6 +402,8 @@ struct global_renderer_state {
+    bool use_egl_fence : 1;
+ #endif
+    bool d3d_share_texture : 1;
++   /* conditional rendering done by reading the query result on the CPU */
++   bool emulate_cond_render : 1;
+    /* system values as plain uniforms instead of a uniform block */
+    bool sysvals_as_uniforms : 1;
+    bool gbm_layout_feat : 1;
+@@ -794,6 +796,7 @@ struct vrend_sub_context {
+ 
+    uint32_t cond_render_q_id;
+    GLenum cond_render_gl_mode;
++   bool cond_render_paused;
+ 
+    struct vrend_image_view image_views[PIPE_SHADER_TYPES][PIPE_MAX_SHADER_IMAGES];
+    uint32_t images_used_mask[PIPE_SHADER_TYPES];
+@@ -881,6 +884,7 @@ struct vrend_context {
+ 
+ static int get_glsl_version(void);
+ static void vrend_pause_render_condition(struct vrend_context *ctx, bool pause);
++static bool vrend_render_condition_skip(struct vrend_context *ctx);
+ static void vrend_update_viewport_state(struct vrend_sub_context *sub_ctx);
+ static void vrend_update_scissor_state(struct vrend_sub_context *sub_ctx);
+ static void vrend_destroy_query_object(void *obj_ptr);
+@@ -4833,6 +4837,9 @@ void vrend_clear(struct vrend_context *ctx, unsigned buffers,
+    if (ctx->ctx_switch_pending)
+       vrend_finish_context_switch(ctx);
+ 
++   if (vrend_render_condition_skip(ctx))
++      return;
++
+    vrend_update_frontface_state(sub_ctx);
+    if (sub_ctx->stencil_state_dirty)
+       vrend_update_stencil_state(sub_ctx);
+@@ -4945,6 +4952,9 @@ void vrend_clear_surface(struct vrend_context *ctx, uint32_t surf_handle,
+       return;
+    }
+ 
++   if (render_condition_enabled && vrend_render_condition_skip(ctx))
++      return;
++
+    if (render_condition_enabled == false)
+       vrend_pause_render_condition(ctx, true);
+ 
+@@ -6036,6 +6046,9 @@ int vrend_draw_vbo(struct vrend_context *ctx,
+       return 0;
+    }
+ 
++   if (vrend_render_condition_skip(ctx))
++      return 0;
++
+    vrend_use_program(sub_ctx->prog);
+ 
+    if (has_feature(feat_draw_parameters) &&
+@@ -7737,6 +7750,10 @@ int vrend_renderer_init(const struct vrend_if_cbs *cbs, uint32_t flags)
+    init_features(gles ? 0 : gl_ver,
+                  gles ? gl_ver : 0);
+ 
++   vrend_state.emulate_cond_render = !has_feature(feat_gl_conditional_render) &&
++                                     !has_feature(feat_nv_conditional_render) &&
++                                     has_feature(feat_occlusion_query_boolean);
++
+    if (gles && has_feature(feat_ubo)) {
+       GLint vs_blocks = 0, fs_blocks = 0;
+       glGetIntegerv(GL_MAX_VERTEX_UNIFORM_BLOCKS, &vs_blocks);
+@@ -11350,6 +11367,9 @@ void vrend_renderer_blit(struct vrend_context *ctx,
+       return;
+    }
+ 
++   if (info->render_condition_enable && vrend_render_condition_skip(ctx))
++      return;
++
+    if (info->render_condition_enable == false)
+       vrend_pause_render_condition(ctx, true);
+ 
+@@ -12064,8 +12084,50 @@ int vrend_get_query_result_qbo(struct vrend_context *ctx, uint32_t handle,
+   return 0;
+ }
+ 
++/* True when an emulated render condition says the next draw, clear or blit
++ * must not happen. */
++static bool vrend_render_condition_skip(struct vrend_context *ctx)
++{
++   struct vrend_sub_context *sub = ctx->sub;
++   GLuint result = 0;
++   bool inverted, wait;
++
++   if (!vrend_state.emulate_cond_render || !sub->cond_render_q_id || sub->cond_render_paused)
++      return false;
++
++   switch (sub->cond_render_gl_mode) {
++   case GL_QUERY_WAIT:
++   case GL_QUERY_BY_REGION_WAIT:
++      inverted = false; wait = true; break;
++   case GL_QUERY_NO_WAIT:
++   case GL_QUERY_BY_REGION_NO_WAIT:
++      inverted = false; wait = false; break;
++   case GL_QUERY_WAIT_INVERTED:
++   case GL_QUERY_BY_REGION_WAIT_INVERTED:
++      inverted = true; wait = true; break;
++   case GL_QUERY_NO_WAIT_INVERTED:
++   case GL_QUERY_BY_REGION_NO_WAIT_INVERTED:
++      inverted = true; wait = false; break;
++   default:
++      return false;
++   }
++
++   if (!wait) {
++      GLuint available = 0;
++      glGetQueryObjectuiv(sub->cond_render_q_id, GL_QUERY_RESULT_AVAILABLE, &available);
++      if (!available)
++         return false;
++   }
++   glGetQueryObjectuiv(sub->cond_render_q_id, GL_QUERY_RESULT, &result);
++   return (result != 0) == inverted;
++}
++
+ static void vrend_pause_render_condition(struct vrend_context *ctx, bool pause)
+ {
++   if (vrend_state.emulate_cond_render) {
++      ctx->sub->cond_render_paused = pause;
++      return;
++   }
+    if (pause) {
+       if (ctx->sub->cond_render_q_id) {
+          if (has_feature(feat_gl_conditional_render))
+@@ -12109,7 +12171,8 @@ void vrend_render_condition(struct vrend_context *ctx,
+    if (!q)
+       return;
+ 
+-   if (condition && !has_feature(feat_conditional_render_inverted))
++   if (condition && !has_feature(feat_conditional_render_inverted) &&
++       !vrend_state.emulate_cond_render)
+       return;
+    switch (mode) {
+    case PIPE_RENDER_COND_WAIT:
+@@ -12130,6 +12193,7 @@ void vrend_render_condition(struct vrend_context *ctx,
+ 
+    ctx->sub->cond_render_q_id = q->id;
+    ctx->sub->cond_render_gl_mode = glmode;
++   ctx->sub->cond_render_paused = false;
+    if (has_feature(feat_gl_conditional_render))
+       glBeginConditionalRender(q->id, glmode);
+    else if (has_feature(feat_nv_conditional_render))
+@@ -12302,7 +12366,8 @@ static void vrend_renderer_fill_caps_v1(int gl_ver, int gles_ver, union virgl_ca
+       set_format_bit(&caps->v1.vertexbuffer, VIRGL_FORMAT_R11G11B10_FLOAT);
+ 
+    if (has_feature(feat_nv_conditional_render) ||
+-       has_feature(feat_gl_conditional_render))
++       has_feature(feat_gl_conditional_render) ||
++       vrend_state.emulate_cond_render)
+       caps->v1.bset.conditional_render = 1;
+ 
+    if (has_feature(feat_indep_blend))

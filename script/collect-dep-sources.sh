@@ -11,7 +11,8 @@
 #
 #   linux-amd64    dpkg and apt-get source (deb-src must be enabled)
 #   darwin-arm64   Homebrew: brew fetch --build-from-source and the formula
-#   windows-amd64  rpm and dnf download --source (Fedora mingw packages)
+#   windows-amd64  pacman and repo.msys2.org/mingw/sources (MSYS2 UCRT64
+#                  packages, source packages checked with pacman-key)
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 
@@ -157,21 +158,21 @@ PY
     windows-amd64)
       built="$(dirname "$(dirname "$real")")/pvm-source"
       if [ -f "$built/PACKAGE" ]; then
-        # A library this build compiled from a Fedora source RPM
-        # (script/ci/windows-libslirp.sh).
-        IFS=$'\t' read -r pkg ver license < "$built/PACKAGE"
-        lic="licenses/$pkg/"
+        # A library this build compiled itself (script/ci/windows-virglrenderer.sh):
+        # its source, patches and license were kept next to the install.
+        IFS=$'\t' read -r pkg ver license note < "$built/PACKAGE"
         if [ -z "${done_pkg[$pkg]:-}" ]; then
-          mkdir -p "$tree/doc/licenses/$pkg"
+          mkdir -p "$tree/doc/licenses/$pkg" "$out/$pkg"
           cp "$built"/licenses/* "$tree/doc/licenses/$pkg/"
-          cp "$built"/*.src.rpm "$out/"
+          (cd "$built" && find . -mindepth 1 -maxdepth 1 ! -name licenses ! -name PACKAGE -exec cp -R {} "$out/$pkg/" \;)
           done_pkg[$pkg]=1
         fi
-        printf '%s\t%s\t%s\t%s\n' "$file" "$pkg (built from the Fedora source RPM)" "$ver" "$license" >> "$third"
+        printf '%s\t%s\t%s\t%s\n' "$file" "$pkg ($note)" "$ver" "$license" >> "$third"
         continue
       fi
-      rpm -qf "$real" >/dev/null 2>&1 || die "no package owns $real ($file)"
-      read -r pkg ver srpm < <(rpm -qf --qf '%{NAME} %{VERSION}-%{RELEASE} %{SOURCERPM}\n' "$real" | head -1)
+      pkg=$(pacman -Qqo "$real" 2>/dev/null | head -1) || true
+      [ -n "$pkg" ] || die "no MSYS2 package owns $real ($file)"
+      ver=$(pacman -Q "$pkg" | awk '{print $2}')
       lic="licenses/$pkg/"
       if [ -z "${done_pkg[$pkg]:-}" ]; then
         mkdir -p "$tree/doc/licenses/$pkg"
@@ -180,12 +181,22 @@ PY
           [ -f "$f" ] || continue
           cp "$f" "$tree/doc/licenses/$pkg/"
           n=$((n + 1))
-        done < <(rpm -qL "$pkg")
-        [ "$n" -gt 0 ] || rpm -q --qf '%{LICENSE}\n' "$pkg" > "$tree/doc/licenses/$pkg/LICENSE-SPDX"
-        if [ ! -f "$out/$srpm" ]; then
-          dnf --quiet --enablerepo=fedora-source --enablerepo=updates-source download --source --destdir "$out" "$pkg-$ver" ||
-            die "cannot download the source of $pkg $ver"
-          [ -f "$out/$srpm" ] || die "dnf did not download $srpm"
+        done < <(pacman -Qlq "$pkg" | grep '/share/licenses/')
+        [ "$n" -gt 0 ] || pacman -Qi "$pkg" | sed -n 's/^Licenses *: //p' > "$tree/doc/licenses/$pkg/LICENSE-SPDX"
+        # MSYS2 publishes each package base's source as <base>-<ver>.src.tar.zst
+        # with a detached signature by an MSYS2 packager key.
+        base=$(awk '/^%BASE%$/ {getline; print; exit}' "/var/lib/pacman/local/$pkg-$ver/desc")
+        [ -n "$base" ] || die "no package base recorded for $pkg $ver"
+        srcpkg="$base-$ver.src.tar.zst"
+        if [ ! -f "$out/$srcpkg" ]; then
+          for f in "$srcpkg" "$srcpkg.sig"; do
+            curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' \
+              --connect-timeout 20 --retry 5 --retry-all-errors \
+              -o "$out/$f" "https://repo.msys2.org/mingw/sources/$f" || die "cannot download the source of $pkg $ver ($f)"
+          done
+          # gpgv against pacman's keyring: read-only, unlike pacman-key --verify.
+          gpgv --keyring /etc/pacman.d/gnupg/pubring.gpg "$out/$srcpkg.sig" "$out/$srcpkg" >/dev/null 2>&1 ||
+            die "$srcpkg does not carry a valid MSYS2 signature"
         fi
         done_pkg[$pkg]=1
       fi
@@ -193,7 +204,7 @@ PY
     *) die "unknown host $host" ;;
   esac
   case "$host" in
-    windows-amd64) license=$(rpm -q --qf '%{LICENSE}' "$pkg") ;;
+    windows-amd64) license=$(pacman -Qi "$pkg" | sed -n 's/^Licenses *: //p') ;;
     darwin-arm64) license=$(cat "$out/$pkg/LICENSE-SPDX") ;;
     *) license="see doc/$lic" ;;
   esac

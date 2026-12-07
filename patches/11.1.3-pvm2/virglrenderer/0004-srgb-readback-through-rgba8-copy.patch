@@ -1,0 +1,270 @@
+From: pvm-qemu
+Subject: [PATCH] vrend: read sRGB textures through an RGBA8 copy on GLES hosts
+
+ANGLE reads sRGB colour buffers pixel by pixel: a 1920x1080 readback
+takes 25-30 ms, against 7-9 ms for the same bytes in an RGBA8 texture.
+Readback of sRGB textures as RGBA/UNSIGNED_BYTE now draws them in the blit
+context into a cached RGBA8 texture: sampling decodes to linear and the
+shader encodes back to sRGB, so the bytes come out unchanged, and the copy
+is read instead. A self-test with all 256 values per channel runs once and
+turns the path off if any byte differs; VIRGL_NO_SRGB_READBACK=1 turns it
+off too.
+
+Checked byte for byte against the direct read over 89 frames of glmark2
+scenes at 1280x720 and 1920x1080; VirtualGL readback in the guest takes
+about half as long.
+
+Upstream: pending
+---
+ src/vrend/vrend_blitter.c  | 184 +++++++++++++++++++++++++++++++++++++
+ src/vrend/vrend_blitter.h  |   7 ++
+ src/vrend/vrend_renderer.c |  18 +++-
+ 3 files changed, 207 insertions(+), 2 deletions(-)
+
+diff --git a/src/vrend/vrend_blitter.c b/src/vrend/vrend_blitter.c
+index f829115..8d66b3a 100644
+--- a/src/vrend/vrend_blitter.c
++++ b/src/vrend/vrend_blitter.c
+@@ -906,6 +906,183 @@ void vrend_renderer_blit_gl(ASSERTED struct vrend_context *ctx,
+    glBindTexture(src_res->target, 0);
+ }
+ 
++static const char srgb_read_vs[] =
++   "#version 300 es\n"
++   "void main() {\n"
++   "   gl_Position = vec4(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID & 2) * 2 - 1), 0.0, 1.0);\n"
++   "}\n";
++
++/* texelFetch decodes sRGB to linear; encode it back so the RGBA8 target holds the original bytes. */
++static const char srgb_read_fs[] =
++   "#version 300 es\n"
++   "precision highp float;\n"
++   "precision highp int;\n"
++   "uniform highp sampler2D samp;\n"
++   "uniform ivec2 offset;\n"
++   "uniform int lod;\n"
++   "out vec4 color;\n"
++   "vec3 encode(vec3 c) {\n"
++   "   return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));\n"
++   "}\n"
++   "void main() {\n"
++   "   vec4 t = texelFetch(samp, ivec2(gl_FragCoord.xy) + offset, lod);\n"
++   "   color = vec4(encode(t.rgb), t.a);\n"
++   "}\n";
++
++static struct {
++   bool tried, ok;
++   GLuint prog, fbo, tex, sampler;
++   GLint loc_offset, loc_lod;
++   int width, height;
++} srgb_read;
++
++static bool srgb_read_target(int width, int height)
++{
++   if (srgb_read.tex && width <= srgb_read.width && height <= srgb_read.height)
++      return true;
++   width = MAX2(width, srgb_read.width);
++   height = MAX2(height, srgb_read.height);
++   if (srgb_read.tex)
++      glDeleteTextures(1, &srgb_read.tex);
++   glGenTextures(1, &srgb_read.tex);
++   glBindTexture(GL_TEXTURE_2D, srgb_read.tex);
++   glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
++   glBindTexture(GL_TEXTURE_2D, 0);
++   glBindFramebuffer(GL_FRAMEBUFFER, srgb_read.fbo);
++   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, srgb_read.tex, 0);
++   srgb_read.width = width;
++   srgb_read.height = height;
++   return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++}
++
++/* Draws the sRGB texture's (x, y, width, height) into the target's corner. */
++static void srgb_read_draw(GLuint src_tex, uint32_t level, int x, int y, int width, int height)
++{
++   GLint viewport[4];
++
++   glGetIntegerv(GL_VIEWPORT, viewport);
++   glBindFramebuffer(GL_FRAMEBUFFER, srgb_read.fbo);
++   glViewport(0, 0, width, height);
++   glDisable(GL_SCISSOR_TEST);
++   glDisable(GL_BLEND);
++   glDisable(GL_DEPTH_TEST);
++   glDisable(GL_STENCIL_TEST);
++   glDisable(GL_CULL_FACE);
++   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++   glUseProgram(srgb_read.prog);
++   glUniform2i(srgb_read.loc_offset, x, y);
++   glUniform1i(srgb_read.loc_lod, level);
++   glActiveTexture(GL_TEXTURE0);
++   glBindTexture(GL_TEXTURE_2D, src_tex);
++   glBindSampler(0, srgb_read.sampler);
++   glBindVertexArray(vrend_blit_ctx.vaoid);
++   glDrawArrays(GL_TRIANGLES, 0, 3);
++   glBindSampler(0, 0);
++   glBindTexture(GL_TEXTURE_2D, 0);
++   glUseProgram(0);
++   glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
++}
++
++static bool srgb_read_init(void)
++{
++   GLuint vs = blit_shader_build_and_check(GL_VERTEX_SHADER, srgb_read_vs);
++   GLuint fs = blit_shader_build_and_check(GL_FRAGMENT_SHADER, srgb_read_fs);
++   if (!vs || !fs)
++      return false;
++   srgb_read.prog = glCreateProgram();
++   glAttachShader(srgb_read.prog, vs);
++   glAttachShader(srgb_read.prog, fs);
++   bool linked = blit_shader_link_and_check(srgb_read.prog);
++   glDeleteShader(vs);
++   glDeleteShader(fs);
++   if (!linked) {
++      srgb_read.prog = 0;
++      return false;
++   }
++   glUseProgram(srgb_read.prog);
++   glUniform1i(glGetUniformLocation(srgb_read.prog, "samp"), 0);
++   srgb_read.loc_offset = glGetUniformLocation(srgb_read.prog, "offset");
++   srgb_read.loc_lod = glGetUniformLocation(srgb_read.prog, "lod");
++   glUseProgram(0);
++
++   glGenSamplers(1, &srgb_read.sampler);
++   glSamplerParameteri(srgb_read.sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++   glSamplerParameteri(srgb_read.sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++   glGenFramebuffers(1, &srgb_read.fbo);
++   return glGetError() == GL_NO_ERROR;
++}
++
++/* Every byte value through the same path must come back unchanged. */
++static bool srgb_read_selftest(void)
++{
++   uint8_t in[256 * 4], out[256 * 4];
++   GLuint tex;
++   int bad = 0;
++
++   for (int i = 0; i < 256; i++) {
++      in[i * 4 + 0] = i;
++      in[i * 4 + 1] = 255 - i;
++      in[i * 4 + 2] = (i * 7) & 255;
++      in[i * 4 + 3] = (i * 13) & 255;
++   }
++   glGenTextures(1, &tex);
++   glBindTexture(GL_TEXTURE_2D, tex);
++   glTexStorage2D(GL_TEXTURE_2D, 1, GL_SRGB8_ALPHA8, 256, 1);
++   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, in);
++   glBindTexture(GL_TEXTURE_2D, 0);
++
++   if (srgb_read_target(256, 1)) {
++      srgb_read_draw(tex, 0, 0, 0, 256, 1);
++      glBindFramebuffer(GL_FRAMEBUFFER, srgb_read.fbo);
++      glPixelStorei(GL_PACK_ALIGNMENT, 4);
++      memset(out, 0, sizeof(out));
++      glReadPixels(0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE, out);
++      for (unsigned i = 0; i < sizeof(in); i++)
++         bad += in[i] != out[i];
++   } else {
++      bad = -1;
++   }
++   glDeleteTextures(1, &tex);
++   if (bad || glGetError() != GL_NO_ERROR) {
++      virgl_warn("sRGB readback copy is not exact (%d bytes differ), reading sRGB textures directly\n", bad);
++      return false;
++   }
++   return true;
++}
++
++bool vrend_blitter_read_srgb(struct vrend_resource *src_res, uint32_t level,
++                             int x, int y, int width, int height,
++                             int row_length, size_t buf_size, void *data)
++{
++   size_t stride = (size_t)(row_length ? row_length : width) * 4;
++
++   if (!width || !height || stride * (height - 1) + (size_t)width * 4 > buf_size)
++      return false;
++
++   vrend_renderer_init_blit_ctx(&vrend_blit_ctx);
++   if (!vrend_blit_ctx.use_gles)
++      return false;
++   if (!srgb_read.tried) {
++      srgb_read.tried = true;
++      while (glGetError() != GL_NO_ERROR)
++         ;
++      srgb_read.ok = !getenv("VIRGL_NO_SRGB_READBACK") && srgb_read_init() && srgb_read_selftest();
++   }
++   if (!srgb_read.ok || !srgb_read_target(width, height))
++      return false;
++
++   while (glGetError() != GL_NO_ERROR)
++      ;
++   srgb_read_draw(src_res->gl_id, level, x, y, width, height);
++   glBindFramebuffer(GL_FRAMEBUFFER, srgb_read.fbo);
++   glPixelStorei(GL_PACK_ROW_LENGTH, row_length);
++   glPixelStorei(GL_PACK_ALIGNMENT, 4);
++   glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, data);
++   glPixelStorei(GL_PACK_ROW_LENGTH, 0);
++   return glGetError() == GL_NO_ERROR;
++}
++
+ static void delete_program_cb(struct hash_entry *entry)
+ {
+    glDeleteProgram(pointer_to_uintptr(entry->data));
+@@ -914,6 +1091,13 @@ static void delete_program_cb(struct hash_entry *entry)
+ void vrend_blitter_fini(void)
+ {
+    vrend_blit_ctx.initialised = false;
++   if (srgb_read.prog)
++      glDeleteProgram(srgb_read.prog);
++   if (srgb_read.tex)
++      glDeleteTextures(1, &srgb_read.tex);
++   if (srgb_read.sampler)
++      glDeleteSamplers(1, &srgb_read.sampler);
++   memset(&srgb_read, 0, sizeof(srgb_read));
+    if (vrend_blit_ctx.blit_programs)
+       _mesa_hash_table_u64_destroy(vrend_blit_ctx.blit_programs, delete_program_cb);
+    vrend_clicbs->destroy_gl_context(vrend_blit_ctx.gl_context);
+diff --git a/src/vrend/vrend_blitter.h b/src/vrend/vrend_blitter.h
+index 91e2435..d6167ee 100644
+--- a/src/vrend/vrend_blitter.h
++++ b/src/vrend/vrend_blitter.h
+@@ -188,4 +188,11 @@ void vrend_renderer_blit_gl(ASSERTED struct vrend_context *ctx,
+                             const struct vrend_blit_info *info);
+ void vrend_blitter_fini(void);
+ 
++/* Reads an sRGB 2D texture as RGBA/UNSIGNED_BYTE through a plain RGBA8 copy.
++ * Leaves the blitter's GL context current; returns false when the caller
++ * must read it the usual way. */
++bool vrend_blitter_read_srgb(struct vrend_resource *src_res, uint32_t level,
++                             int x, int y, int width, int height,
++                             int row_length, size_t buf_size, void *data);
++
+ #endif
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 02dbbe9..c93a1d8 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -9856,8 +9856,22 @@ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
+       }
+    }
+ 
+-   do_readpixels(res, 0, info->level, info->box->z, info->box->x, y1,
+-                 info->box->width, info->box->height, format, type, send_size, data);
++   bool fast_read = false;
++   if (vrend_state.use_gles && util_format_is_srgb(res->base.format) &&
++       res->target == GL_TEXTURE_2D && res->base.nr_samples <= 1 &&
++       has_bit(res->storage_bits, VREND_STORAGE_GL_TEXTURE) &&
++       info->box->z == 0 && info->box->depth == 1 &&
++       format == GL_RGBA && type == GL_UNSIGNED_BYTE &&
++       !(has_feature(feat_mesa_invert) && actually_invert)) {
++      fast_read = vrend_blitter_read_srgb(res, info->level, info->box->x, y1,
++                                     info->box->width, info->box->height,
++                                     (!need_temp && row_stride) ? row_stride : 0,
++                                     send_size, data);
++      vrend_sync_make_current(ctx->sub->gl_context);
++   }
++   if (!fast_read)
++      do_readpixels(res, 0, info->level, info->box->z, info->box->x, y1,
++                    info->box->width, info->box->height, format, type, send_size, data);
+ 
+    /* on GLES, texture-backed BGR* resources are always stored with RGB* internal format, but
+     * the guest will expect to readback the data in BGRA format.

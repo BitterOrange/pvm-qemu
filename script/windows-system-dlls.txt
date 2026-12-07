@@ -8,9 +8,11 @@ cfgmgr32.dll
 comctl32.dll
 comdlg32.dll
 crypt32.dll
+d3d9.dll
 dbghelp.dll
 dnsapi.dll
 dwmapi.dll
+dxgi.dll
 gdi32.dll
 hid.dll
 imm32.dll

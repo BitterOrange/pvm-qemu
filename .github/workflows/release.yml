@@ -67,7 +67,8 @@ jobs:
             want+=("$(host_asset "$TAG" "$h")" "$(deps_asset "$TAG" "$h")")
           done
           cd release
-          have=$(find . -maxdepth 1 -type f -printf '%f\n' | sort)
+          # A deps-source asset over 1 GiB comes as .partNN files (script/split-asset.sh).
+          have=$(find . -maxdepth 1 -type f -printf '%f\n' | sed -E 's/\.part[0-9]{2}$//' | sort -u)
           [ "$have" = "$(printf '%s\n' "${want[@]}" | sort)" ] || { printf 'unexpected asset set:\n%s\n' "$have" >&2; exit 1; }
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
