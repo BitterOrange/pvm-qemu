@@ -21,7 +21,7 @@ out=$(cd "$out" && pwd)
 p=mingw-w64-ucrt-x86_64
 pkgs=("$p-gcc" "$p-binutils" "$p-pkgconf" "$p-meson" "$p-ninja" "$p-python"
       "$p-glib2" "$p-pixman" "$p-libslirp" "$p-dtc" "$p-zlib"
-      make patch diffutils bzip2 curl gnupg)
+      make patch diffutils bzip2 curl gnupg git)
 if [ -n "$VIRGL_VERSION" ]; then
   pkgs+=("$p-python-yaml" "$p-libepoxy" "$p-angleproject")
 fi
