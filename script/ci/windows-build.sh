@@ -51,6 +51,6 @@ PVMQ_DLL_DIRS="$dll_dirs" PVMQ_RUNTIME_DLLS="$runtime_dlls" "$PVMQ_ROOT/script/p
 cp "$out/build-packages.txt" "$tree/doc/build-packages.txt"
 python3 "$PVMQ_ROOT/script/finish-tree.py" --tree "$tree" --tag "$tag" --host windows-amd64 \
   --src "$src" --configure "$prefix.configure" \
-  --env "msys2_runtime=$(pacman -Q msys2-runtime | awk '{print $2}')" \
+  --env "msys_runtime=$(pacman -Q msys2-runtime | awk '{print $2}')" \
   --env "run_id=${GITHUB_RUN_ID:-local}" --env "commit=${GITHUB_SHA:-local}"
 "$PVMQ_ROOT/script/check-closure.sh" windows-amd64 "$tree"
