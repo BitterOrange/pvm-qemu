@@ -114,10 +114,9 @@ sed '1d' "$work/patches/0001-test.patch" > "$work/patches/0002-test.patch"
 expect_refused "a patch without an Upstream line" \
   "$PVMQ_ROOT/script/apply-patches.sh" "$work/patches" "$work/src" 0002-test.patch
 
-# The virglrenderer exception does not reach QEMU: a pending patch is refused
-# for QEMU and applies only with --virglrenderer.
+# An Upstream line that names nothing upstream is refused for both.
 cat > "$work/patches/0003-test.patch" <<'EOF'
-Upstream: pending
+Upstream: somewhere
 --- a/file.txt
 +++ b/file.txt
 @@ -1,5 +1,5 @@
@@ -128,13 +127,17 @@ Upstream: pending
  four
  five
 EOF
-expect_refused_for "a QEMU patch that is only pending upstream" "no valid 'Upstream:' line" \
+expect_refused_for "a QEMU patch with a bogus Upstream line" "no valid 'Upstream:' line" \
   "$PVMQ_ROOT/script/apply-patches.sh" "$work/patches" "$work/src" 0003-test.patch
-if "$PVMQ_ROOT/script/apply-patches.sh" --virglrenderer "$work/patches" "$work/src" 0003-test.patch >"$work/out" 2>&1 &&
+expect_refused_for "a virglrenderer patch with a bogus Upstream line" "no valid 'Upstream:' line" \
+  "$PVMQ_ROOT/script/apply-patches.sh" --virglrenderer "$work/patches" "$work/src" 0003-test.patch
+# A pending patch applies, for QEMU as for virglrenderer.
+sed 's/^Upstream: somewhere$/Upstream: pending/' "$work/patches/0003-test.patch" > "$work/patches/0004-test.patch"
+if "$PVMQ_ROOT/script/apply-patches.sh" "$work/patches" "$work/src" 0004-test.patch >"$work/out" 2>&1 &&
    grep -qx THREE "$work/src/file.txt"; then
-  echo "ok: applied a pending virglrenderer patch"
+  echo "ok: applied a pending QEMU patch"
 else
-  echo "FAIL: a pending virglrenderer patch did not apply" >&2
+  echo "FAIL: a pending QEMU patch did not apply" >&2
   cat "$work/out" >&2
   failures=$((failures + 1))
 fi

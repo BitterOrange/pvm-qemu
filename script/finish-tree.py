@@ -150,8 +150,11 @@ def main():
     for p in env.get("PATCHES", "").split():
         path = os.path.join(ROOT, "patches", a.tag, p)
         with open(path, encoding="utf-8") as f:
-            m = re.search(r"^Upstream: ([0-9a-f]{40})$", f.read(), re.M)
-        patches.append({"file": p, "sha256": sha256(path), "upstream_commit": m.group(1)})
+            m = re.search(r"^Upstream: (\S+)$", f.read(), re.M)
+        entry = {"file": p, "sha256": sha256(path), "upstream": m.group(1)}
+        if re.fullmatch(r"[0-9a-f]{40}", m.group(1)):
+            entry["upstream_commit"] = m.group(1)
+        patches.append(entry)
     virgl = None
     if env.get("VIRGL_VERSION"):
         vpatches = []
