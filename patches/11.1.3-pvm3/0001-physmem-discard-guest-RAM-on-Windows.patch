@@ -1,0 +1,39 @@
+From: pvm-qemu
+Subject: [PATCH] physmem: discard guest RAM on Windows
+
+ram_block_discard_shared_range() has no way to drop pages on Windows
+and fails with "MADVISE not available", so a balloon with free page
+reporting gives no memory back, and logs an error for every report.
+Decommit the range and commit it again: Windows takes the pages back,
+and they read as zero on the next access, as the function promises.
+Guest RAM on Windows comes from VirtualAlloc() (qemu_anon_ram_alloc()).
+
+Upstream: pending
+---
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -4191,6 +4191,24 @@
+                              __func__, rb->idstr, offset, length, ret);
+                 goto err;
+             }
++#elif defined(_WIN32)
++            /*
++             * Decommitting hands the pages back to Windows, and committing
++             * them again makes them read as zero on the next access, as
++             * MADV_DONTNEED does for private anonymous memory. Guest RAM
++             * comes from VirtualAlloc() in qemu_anon_ram_alloc().
++             */
++            if (!VirtualFree(host_startaddr, length, MEM_DECOMMIT) ||
++                !VirtualAlloc(host_startaddr, length, MEM_COMMIT,
++                              PAGE_READWRITE)) {
++                ret = -EINVAL;
++                error_report("%s: Failed to discard range "
++                             "%s:%" PRIx64 " +%zx (Windows error %lu)",
++                             __func__, rb->idstr, offset, length,
++                             GetLastError());
++                goto err;
++            }
++            ret = 0;
+ #else
+             ret = -ENOSYS;
+             error_report("%s: MADVISE not available %s:%" PRIx64 " +%zx (%d)",

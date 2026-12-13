@@ -1,0 +1,21 @@
+From: MSYS2 MINGW-packages, mingw-w64-virglrenderer/001-void-param.patch
+Subject: [PATCH] c11/threads_win32: give impl_tss_dtor_invoke a void parameter list
+
+Build fix for mingw-w64, carried by MSYS2's virglrenderer package
+(MINGW-packages commit bc37c8776dd7e17757cffcffb79fc392422651fc).
+
+Upstream: pending
+---
+diff --git a/src/mesa/compat/c11/threads_win32.h b/src/mesa/compat/c11/threads_win32.h
+index 9f00d444..be25122b 100644
+--- a/src/mesa/compat/c11/threads_win32.h
++++ b/src/mesa/compat/c11/threads_win32.h
+@@ -175,7 +175,7 @@ static int impl_tss_dtor_register(tss_t key, tss_dtor_t dtor)
+     return 0;
+ }
+ 
+-static void impl_tss_dtor_invoke()
++static void impl_tss_dtor_invoke(void)
+ {
+     int i;
+     for (i = 0; i < EMULATED_THREADS_TSS_DTOR_SLOTNUM; i++) {

@@ -28,9 +28,9 @@ VIRGL_SHA256=<sha256 of virglrenderer-1.3.0.tar.bz2>
 VIRGL_PATCHES=0001-....patch 0002-....patch
 ```
 
-`PATCHES` lists files in `patches/<tag>/`, applied in order. Every patch must be a commit that is already in upstream QEMU, named in an `Upstream: <commit>` line. Tags and releases are never moved or deleted.
+`PATCHES` lists files in `patches/<tag>/`, applied in order. Each patch says where it stands upstream in an `Upstream:` line: the QEMU commit it comes from, its qemu-devel thread, or `pending` until it is sent. A patch that is not yet in QEMU is sent upstream and dropped from the next tag once a QEMU release has it. Tags and releases are never moved or deleted.
 
-The `VIRGL_*` lines are only in releases whose Windows build bundles virglrenderer for virtio-gpu 3D. `VIRGL_PATCHES` lists files in `patches/<tag>/virglrenderer/`. They are the one exception to the upstream-only rule: virglrenderer patches may wait for review upstream, so each names its merge request or says `Upstream: pending`, and each is dropped once a virglrenderer release has it. They are public here, listed with their digests in every build's `pvm-qemu.json`, and published in the deps-source asset.
+The `VIRGL_*` lines are only in releases whose Windows build bundles virglrenderer for virtio-gpu 3D. `VIRGL_PATCHES` lists files in `patches/<tag>/virglrenderer/`. Like the QEMU patches, each names its upstream commit or merge request or says `Upstream: pending`, and each is dropped once a virglrenderer release has it. They are public here, listed with their digests in every build's `pvm-qemu.json`, and published in the deps-source asset.
 
 ## What a build is
 

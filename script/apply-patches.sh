@@ -2,17 +2,18 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # apply-patches.sh [--virglrenderer] <patch-dir> <source-dir> [patch...]
 #
-# Applies each patch in order with no fuzz. Every QEMU patch must name the
-# upstream commit it comes from in an "Upstream: <40-hex sha>" line: this
-# repository carries only changes that are already in QEMU.
+# Applies each patch in order with no fuzz. Every QEMU patch names where it
+# stands upstream in an "Upstream:" line: the 40-hex commit it comes from,
+# its qemu-devel thread on lore.kernel.org, or "pending" until it is sent
+# (see AGENTS.md).
 #
-# With --virglrenderer the patches are for the bundled virglrenderer, the one
-# exception to that rule: a patch may also say "Upstream: <merge request URL>"
-# or "Upstream: pending" while it waits to be merged (see AGENTS.md).
+# With --virglrenderer the patches are for the bundled virglrenderer: a
+# patch says "Upstream: <commit>", "Upstream: <merge request URL>" or
+# "Upstream: pending".
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 
-upstream_re='^Upstream: [0-9a-f]{40}$'
+upstream_re='^Upstream: ([0-9a-f]{40}|https://lore\.kernel\.org/qemu-devel/[^[:space:]]+|pending)$'
 if [ "${1:-}" = --virglrenderer ]; then
   upstream_re='^Upstream: ([0-9a-f]{40}|https://gitlab\.freedesktop\.org/virgl/virglrenderer/-/merge_requests/[0-9]+|pending)$'
   shift
