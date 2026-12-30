@@ -19,7 +19,7 @@ case "$target" in
     required=(bios-256k.bin kvmvapic.bin efi-virtio.rom vgabios-stdvga.bin)
     ;;
   aarch64)
-    patterns=("edk2-aarch64-code.fd" "edk2-arm-vars.fd" "efi-*.rom" "pxe-*.rom")
+    patterns=("edk2-aarch64-code.fd" "edk2-arm-vars.f[d]" "efi-*.rom" "pxe-*.rom")
     required=(edk2-aarch64-code.fd efi-virtio.rom)
     ;;
   *) die "unknown target $target" ;;
