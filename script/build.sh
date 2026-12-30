@@ -5,8 +5,8 @@
 # Configures, builds and installs QEMU for one host:
 #   darwin-arm64   native on macOS, with HVF
 #   linux-amd64    native on Linux, with KVM
-#   windows-amd64  native in MSYS2 UCRT64, with WHPX; with PVMQ_VIRGL=1 also
-#                  OpenGL and virglrenderer for virtio-gpu 3D
+#   windows-amd64  native in MSYS2 UCRT64, with WHPX and virtio-9p; with
+#                  PVMQ_VIRGL=1 also OpenGL and virglrenderer for virtio-gpu 3D
 # The configure arguments are written to <prefix>.configure, one per line,
 # for the build manifest.
 #
@@ -73,7 +73,7 @@ case "$host" in
     ;;
   windows-amd64)
     [ "${MSYSTEM:-}" = UCRT64 ] || die "the Windows build runs in an MSYS2 UCRT64 shell"
-    extra=(--target-list=x86_64-softmmu --enable-whpx --disable-virtfs)
+    extra=(--target-list=x86_64-softmmu --enable-whpx --enable-virtfs)
     if [ "${PVMQ_VIRGL:-0}" = 1 ]; then
       extra+=(--enable-opengl --enable-virglrenderer)
     else

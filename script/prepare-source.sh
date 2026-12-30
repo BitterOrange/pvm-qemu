@@ -32,6 +32,7 @@ import posixpath, sys, tarfile
 with tarfile.open(sys.argv[1]) as t:
     members = t.getmembers()
 names = {m.name.rstrip("/") for m in members}
+syms = {m.name.rstrip("/") for m in members if m.issym()}
 dirs = {posixpath.dirname(n) for n in names}
 with open(sys.argv[2], "w", newline="\n") as keep:
     for m in members:
@@ -39,10 +40,12 @@ with open(sys.argv[2], "w", newline="\n") as keep:
             continue
         print(m.name)
         target = posixpath.normpath(posixpath.join(posixpath.dirname(m.name), m.linkname))
-        if not m.linkname.startswith("/") and (target in names or target in dirs):
+        # Chained symlinks (e.g. roms/hexagon-hypervisor) fail on MSYS2's copy-mode
+        # extraction when extracted before their symlink targets.
+        if not m.linkname.startswith("/") and target not in syms and (target in names or target in dirs):
             keep.write(m.name + "\n")
         else:
-            print(f"leaving out {m.name} -> {m.linkname}: the target is not in the tarball", file=sys.stderr)
+            print(f"leaving out {m.name} -> {m.linkname}: target missing or is a symlink", file=sys.stderr)
 PY
   tar -xJf "$tarball" -C "$work" --no-wildcards -X "$links"
   tar -xJf "$tarball" -C "$work" --no-wildcards -T "$keep"

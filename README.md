@@ -73,8 +73,6 @@ These come from QEMU or the host, not from how the builds are made. The weilnetz
 
 - **macOS 15 or later on Apple silicon.** The dependencies are Homebrew's macOS 15 bottles, so the binaries carry `minos 15.0`; the archive's `pvm-qemu.json` records it.
 - **No RAM snapshots under WHPX.** QEMU's WHPX backend adds a migration blocker to every VM ("missing dirty memory tracking support"), in every release so far, so migration and pvm's RAM snapshots fail on native Windows. HVF, KVM and TCG are not affected.
-- **No AVX in WHPX guests yet.** pvm boots WHPX guests with `noxsave` (see pvm's roadmap), but CPUID still lists AVX and AVX2, so programs that check only CPUID and then use AVX die with SIGILL. The XSAVE fixes in QEMU 11.2 are meant to lift this.
-- **No virtio-9p on Windows.** QEMU supports VirtFS only on Linux, macOS and FreeBSD hosts, so the Windows build has none and its manifest declares so.
 - **virtio-gpu 3D on Windows needs a Direct3D 11 GPU.** ANGLE gives virglrenderer OpenGL ES 3.1. ANGLE's Direct3D 11 back end has no sRGB write control, so Mesa in the guest reports OpenGL 2.1 (with uniform buffers and conditional rendering) unless an application asks for more through `MESA_GL_VERSION_OVERRIDE`.
 - **Balloon messages on Windows.** With free-page reporting on, QEMU logs `ram_block_discard_shared_range: MADVISE not available` for every page range the guest reports, because Windows has no matching call; the memory is not returned to the host.
 
@@ -112,7 +110,7 @@ script/validate.sh restore
 `install` moves pvm's current runtime folder aside, never deletes it, and refuses while a VM runs from it. `run` creates a throwaway VM (`pvmqemu-check`) and runs:
 
 - create, start and ssh;
-- `/share` and `pvm mount` (macOS, Linux);
+- `/share` and `pvm mount`;
 - a port map;
 - an exit route with a tunnel-loss check, with `--exit`;
 - a RAM snapshot and its restore (not on Windows: QEMU blocks migration of WHPX VMs, so pvm has no RAM snapshots there);
