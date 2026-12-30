@@ -15,11 +15,11 @@ dest=${3:?}
 case "$target" in
   x86_64)
     patterns=("bios*.bin" "kvmvapic.bin" "linuxboot*.bin" "multiboot*.bin" "pvh.bin" "vgabios*.bin"
-              "efi-*.rom" "pxe-*.rom" "edk2-x86_64*.fd" "edk2-i386-vars.fd")
+              "efi-*.rom" "pxe-*.rom" "edk2-x86_64*.fd" "edk2-i386-vars.f[d]")
     required=(bios-256k.bin kvmvapic.bin efi-virtio.rom vgabios-stdvga.bin)
     ;;
   aarch64)
-    patterns=("edk2-aarch64-code.fd" "edk2-arm-vars.fd" "efi-*.rom" "pxe-*.rom")
+    patterns=("edk2-aarch64-code.fd" "edk2-arm-vars.f[d]" "efi-*.rom" "pxe-*.rom")
     required=(edk2-aarch64-code.fd efi-virtio.rom)
     ;;
   *) die "unknown target $target" ;;

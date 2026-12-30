@@ -36,7 +36,7 @@ The `VIRGL_*` lines are only in releases whose Windows build bundles virglrender
 
 `.github/workflows/build.yml` makes every build. For each tag:
 
-1. **Source.** The QEMU tarball and its signature come from download.qemu.org. The tarball must carry a valid signature from QEMU's release key, whose fingerprint is pinned in `keys/FINGERPRINT`, and match the SHA-256 in the release file (`script/verify-upstream.sh`). Tamper tests prove the checks refuse a changed byte, a signature by another key, another key file and a wrong digest, and that a patch with mismatched context does not apply (`script/test-verify.sh`). Patches apply with no fuzz. virglrenderer publishes no signed tarballs, so its release archive from gitlab.freedesktop.org must match both the SHA-256 and the tag commit in the release file (`script/verify-virglrenderer.sh`; git records the commit in the archive). MSYS2 pins the same archive by the same digest.
+1. **Source.** The QEMU tarball and its signature come from download.qemu.org. The tarball must carry a valid signature from QEMU's release key, whose fingerprint is pinned in `keys/FINGERPRINT`, and match the SHA-256 in the release file (`script/verify-upstream.sh`). Tamper tests prove the checks refuse a changed byte, a signature by another key, another key file and a wrong digest, and that a patch with mismatched context does not apply (`script/test-verify.sh`). Patches apply with no fuzz. virglrenderer publishes no signed tarballs, so its release archive from gitlab.freedesktop.org (falling back to MSYS2's `repo.msys2.org/mingw/sources` package when GitLab blocks runner IPs or re-encodes the archive) must match both the SHA-256 and the tag commit in the release file (`script/verify-virglrenderer.sh`; git records the commit in the archive). MSYS2 pins the same archive by the same digest.
 2. **Build.** `script/build.sh` holds the configure flags. Each build has one system emulator and `qemu-img`, headless, with user networking, and with every optional library feature pvm does not use disabled explicitly.
    - **macOS** builds on macos-15 against Homebrew's glib, pixman and libslirp. `script/pack-darwin.sh` copies those dylibs into `lib/`, rewrites their paths to `@executable_path/../lib`, and signs everything ad hoc. `qemu-system-aarch64` is signed last with only the `com.apple.security.hypervisor` entitlement, which HVF requires.
    - **Linux** builds in a digest-pinned ubuntu:24.04 container. `script/pack-linux.sh` ships the shared library closure including the ELF loader, and runs the executables through it from small sh wrappers, so the build does not depend on the host's libraries. As root on the runner host, `script/probe-linux.sh` starts a copy at another path with every system QEMU directory hidden, and proves it fails once its own firmware is removed. It also starts in debian:12 and fedora:45.
@@ -73,8 +73,6 @@ These come from QEMU or the host, not from how the builds are made. The weilnetz
 
 - **macOS 15 or later on Apple silicon.** The dependencies are Homebrew's macOS 15 bottles, so the binaries carry `minos 15.0`; the archive's `pvm-qemu.json` records it.
 - **No RAM snapshots under WHPX.** QEMU's WHPX backend adds a migration blocker to every VM ("missing dirty memory tracking support"), in every release so far, so migration and pvm's RAM snapshots fail on native Windows. HVF, KVM and TCG are not affected.
-- **No AVX in WHPX guests yet.** pvm boots WHPX guests with `noxsave` (see pvm's roadmap), but CPUID still lists AVX and AVX2, so programs that check only CPUID and then use AVX die with SIGILL. The XSAVE fixes in QEMU 11.2 are meant to lift this.
-- **No virtio-9p on Windows.** QEMU supports VirtFS only on Linux, macOS and FreeBSD hosts, so the Windows build has none and its manifest declares so.
 - **virtio-gpu 3D on Windows needs a Direct3D 11 GPU.** ANGLE gives virglrenderer OpenGL ES 3.1. ANGLE's Direct3D 11 back end has no sRGB write control, so Mesa in the guest reports OpenGL 2.1 (with uniform buffers and conditional rendering) unless an application asks for more through `MESA_GL_VERSION_OVERRIDE`.
 - **Balloon messages on Windows.** With free-page reporting on, QEMU logs `ram_block_discard_shared_range: MADVISE not available` for every page range the guest reports, because Windows has no matching call; the memory is not returned to the host.
 
@@ -112,7 +110,7 @@ script/validate.sh restore
 `install` moves pvm's current runtime folder aside, never deletes it, and refuses while a VM runs from it. `run` creates a throwaway VM (`pvmqemu-check`) and runs:
 
 - create, start and ssh;
-- `/share` and `pvm mount` (macOS, Linux);
+- `/share` and `pvm mount`;
 - a port map;
 - an exit route with a tunnel-loss check, with `--exit`;
 - a RAM snapshot and its restore (not on Windows: QEMU blocks migration of WHPX VMs, so pvm has no RAM snapshots there);

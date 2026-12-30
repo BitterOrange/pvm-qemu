@@ -18,11 +18,11 @@ Upstream: \`qemu-$QEMU_VERSION.tar.xz\`, SHA-256 \`$QEMU_SHA256\`, signed by the
 
 EOF
 if [ -n "$PATCHES" ]; then
-  echo "Patches (each an upstream QEMU commit):"
+  echo "Patches:"
   echo
   for p in $PATCHES; do
-    c=$(sed -nE 's/^Upstream: ([0-9a-f]{40})$/\1/p' "$PVMQ_ROOT/patches/$tag/$p" | head -1)
-    echo "- \`$p\` (upstream $c)"
+    c=$(sed -nE 's/^Upstream: ([^[:space:]]+)$/\1/p' "$PVMQ_ROOT/patches/$tag/$p" | head -1)
+    echo "- \`$p\` (upstream: $c)"
   done
 else
   echo "Patches: none; this is stock QEMU $QEMU_VERSION."

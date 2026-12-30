@@ -44,7 +44,7 @@ HOSTS = {
         "arch": "x86_64", "target": "x86_64-softmmu",
         "system": "bin/qemu-system-x86_64.exe", "system_exec": "bin/qemu-system-x86_64.exe",
         "img": "bin/qemu-img.exe", "firmware_dir": "bin/share",
-        "firmware": "bios-256k.bin", "accels": ["whpx", "tcg"], "virtio_9p": False, "virgl": True,
+        "firmware": "bios-256k.bin", "accels": ["whpx", "tcg"], "virtio_9p": True, "virgl": True,
     },
 }
 
@@ -171,6 +171,9 @@ def main():
         }
     with open(a.configure, encoding="utf-8") as f:
         configure = [l.strip() for l in f if l.strip()]
+    declares_virtio_9p = "--enable-virtfs" in configure
+    if declares_virtio_9p != h["virtio_9p"]:
+        die("the configure arguments and the host disagree about virtfs (virtio-9p)")
     declares_virgl = "--enable-virglrenderer" in configure
     if declares_virgl != (virgl is not None and h["virgl"]):
         die("the configure arguments, the host and releases/<tag>.env disagree about virglrenderer")
@@ -196,7 +199,7 @@ def main():
         "system_exec": h["system_exec"],
         "img": h["img"],
         "firmware_dir": h["firmware_dir"],
-        "declares": {"virtio_9p": h["virtio_9p"], "slirp": True, "accels": h["accels"], "virgl": declares_virgl},
+        "declares": {"virtio_9p": declares_virtio_9p, "slirp": True, "accels": h["accels"], "virgl": declares_virgl},
         "build_env": build_env,
         "source_assets": source_assets,
     }

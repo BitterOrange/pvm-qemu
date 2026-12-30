@@ -1,0 +1,2392 @@
+From: pvm-qemu
+Subject: [PATCH] 9pfs: add Windows host support
+
+Enable QEMU's virtio-9p (VirtFS) local backend on Windows hosts with
+security_model=none and security_model=mapped-file so Linux guests can
+mount host directories over virtio-9p-pci-non-transitional without
+relying on reverse-SSH or stream-based file forwarding.
+
+Key implementation details:
+- Add hw/9pfs/9p-win32.h providing 64-bit st_ino/st_dev stat layout,
+  non-colliding high open flags, and Win32 handle-backed directory
+  streams.
+- Add hw/9pfs/9p-util-win32.c implementing openat/fstat/fstatat/mkdirat/
+  renameat/utimensat/futimens/unlinkat/preadv/pwritev/fstatfs/ftruncate/
+  readlinkat/symlinkat/linkat/fchmod and NtQueryDirectoryFile directory
+  enumeration using FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+  POSIX_SEMANTICS delete/rename, readonly-attribute clearing for 0444
+  unlink/rename, FILE_WRITE_ATTRIBUTES fallback for fchmod on read-only
+  handles, shebang/ELF executable detection, strict single-component
+  confinement against Win32 reserved names and NTFS ADS, and
+  root-directory junction resolution for dynamic mount slots.
+- Translate MinGW UCRT64 errno values to Linux values in errno_to_dotl().
+- Skip Linux-only virtio-9p qtest/libqos tests on Windows hosts.
+
+Upstream: pending
+---
+--- a/meson.build
++++ b/meson.build
+@@ -2339,8 +2339,8 @@
+   .allowed()
+ 
+ have_virtfs = get_option('virtfs') \
+-    .require(host_os == 'linux' or host_os == 'darwin' or host_os == 'freebsd',
+-             error_message: 'virtio-9p (virtfs) requires Linux or macOS or FreeBSD') \
++    .require(host_os == 'linux' or host_os == 'darwin' or host_os == 'freebsd' or host_os == 'windows',
++             error_message: 'virtio-9p (virtfs) requires Linux or macOS or FreeBSD or Windows') \
+     .require(host_os != 'darwin' or cc.has_function('pthread_fchdir_np'),
+              error_message: 'virtio-9p (virtfs) on macOS requires the presence of pthread_fchdir_np') \
+     .require(host_os != 'linux' or libattr.found(),
+--- a/fsdev/meson.build
++++ b/fsdev/meson.build
+@@ -5,7 +5,7 @@
+   '9p-marshal.c',
+   'qemu-fsdev.c',
+ ))
+-if host_os in ['linux', 'darwin', 'freebsd']
++if host_os in ['linux', 'darwin', 'freebsd', 'windows']
+   system_ss.add_all(fsdev_ss)
+   stub_ss.add(files('qemu-fsdev-dummy.c'))
+ endif
+--- a/fsdev/file-op-9p.h
++++ b/fsdev/file-op-9p.h
+@@ -14,8 +14,12 @@
+ #ifndef FILE_OP_9P_H
+ #define FILE_OP_9P_H
+ 
+-#include <dirent.h>
+-#include <utime.h>
++#ifdef CONFIG_WIN32
++# include "hw/9pfs/9p-win32.h"
++#else
++# include <dirent.h>
++# include <utime.h>
++#endif
+ #include "qemu-fsdev-throttle.h"
+ #include "p9array.h"
+ 
+--- a/hw/9pfs/meson.build
++++ b/hw/9pfs/meson.build
+@@ -19,6 +19,8 @@
+   fs_ss.add(files('9p-util-freebsd.c'))
+ elif host_os == 'linux'
+   fs_ss.add(files('9p-util-linux.c'))
++elif host_os == 'windows'
++  fs_ss.add(files('9p-util-win32.c'))
+ endif
+ fs_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen-9p-backend.c'))
+ system_ss.add_all(when: 'CONFIG_FSDEV_9P', if_true: fs_ss)
+--- a/hw/9pfs/9p.h
++++ b/hw/9pfs/9p.h
+@@ -1,9 +1,11 @@
+ #ifndef QEMU_9P_H
+ #define QEMU_9P_H
+ 
++#ifndef CONFIG_WIN32
+ #include <dirent.h>
+ #include <utime.h>
+ #include <sys/resource.h>
++#endif
+ #include "fsdev/file-op-9p.h"
+ #include "fsdev/9p-iov-marshal.h"
+ #include "qemu/thread.h"
+--- a/hw/9pfs/9p-util.h
++++ b/hw/9pfs/9p-util.h
+@@ -15,16 +15,20 @@
+ 
+ #include "qemu/error-report.h"
+ 
++#ifdef CONFIG_WIN32
++#include "9p-win32.h"
++#endif
++
+ #ifdef O_PATH
+ #define O_PATH_9P_UTIL O_PATH
+ #else
+ #define O_PATH_9P_UTIL 0
+ #endif
+ 
+-#ifdef CONFIG_FREEBSD
++#if defined(CONFIG_FREEBSD) || defined(CONFIG_WIN32)
+ /*
+- * FreeBSD does not have these flags, so we can only emulate their intended
+- * behaviour (racily).
++ * FreeBSD and Windows do not define these flags; define them here to match
++ * the generic 9p xattr interface.
+  */
+ #define XATTR_CREATE    0x1
+ #define XATTR_REPLACE   0x2
+@@ -93,6 +97,57 @@
+     } else if (err == EOPNOTSUPP) {
+         err = 95; /* ==EOPNOTSUPP on Linux */
+     }
++#elif defined(CONFIG_WIN32)
++    /* Translate MinGW UCRT64 errno values >= 34 to Linux asm-generic/errno.h. */
++    switch (err) {
++    case EDEADLK:         return 35;
++    case ENAMETOOLONG:    return 36;
++    case ENOLCK:          return 37;
++    case ENOSYS:          return 38;
++    case ENOTEMPTY:       return 39;
++    case ELOOP:           return 40;
++    case ENOMSG:          return 42;
++    case EIDRM:           return 43;
++    case ENOSTR:          return 60;
++    case ENODATA:         return 61;
++    case ETIME:           return 62;
++    case ENOSR:           return 63;
++    case ENOLINK:         return 67;
++    case EPROTO:          return 71;
++    case EBADMSG:         return 74;
++    case EOVERFLOW:       return 75;
++    case EILSEQ:          return 84;
++    case ENOTSOCK:        return 88;
++    case EDESTADDRREQ:    return 89;
++    case EMSGSIZE:        return 90;
++    case EPROTOTYPE:      return 91;
++    case ENOPROTOOPT:     return 92;
++    case EPROTONOSUPPORT: return 93;
++    case ENOTSUP:
++    case EOPNOTSUPP:      return 95;
++    case EAFNOSUPPORT:    return 97;
++    case EADDRINUSE:      return 98;
++    case EADDRNOTAVAIL:   return 99;
++    case ENETDOWN:        return 100;
++    case ENETUNREACH:     return 101;
++    case ENETRESET:       return 102;
++    case ECONNABORTED:    return 103;
++    case ECONNRESET:      return 104;
++    case ENOBUFS:         return 105;
++    case EISCONN:         return 106;
++    case ENOTCONN:        return 107;
++    case ETIMEDOUT:       return 110;
++    case ECONNREFUSED:    return 111;
++    case EHOSTUNREACH:    return 113;
++    case EALREADY:        return 114;
++    case EINPROGRESS:     return 115;
++    case ECANCELED:       return 125;
++    case EOWNERDEAD:      return 130;
++    case ENOTRECOVERABLE: return 131;
++    case ETXTBSY:         return 26;
++    case EWOULDBLOCK:     return 11;
++    default:              break;
++    }
+ #else
+ #error Missing errno translation to Linux for this host system
+ #endif
+@@ -101,10 +156,51 @@
+ 
+ #ifdef CONFIG_DARWIN
+ #define qemu_fgetxattr(...) fgetxattr(__VA_ARGS__, 0, 0)
++#elif defined(CONFIG_WIN32)
++static inline ssize_t qemu_fgetxattr(int fd, const char *name, void *value,
++                                     size_t size)
++{
++    errno = ENOTSUP;
++    return -1;
++}
+ #else
+ #define qemu_fgetxattr fgetxattr
+ #endif
+ 
++#ifdef CONFIG_WIN32
++int qemu_open_root(const char *root_path);
++bool qemu_win32_symlink_escapes(const char *dir_rel, const char *target);
++int qemu_win32_openat(int dirfd, const char *name, int flags, mode_t mode);
++int qemu_win32_fstat(int fd, struct qemu_stat *stbuf);
++int qemu_win32_fstatat(int dirfd, const char *name, struct qemu_stat *stbuf,
++                       int flags);
++int qemu_win32_mkdirat(int dirfd, const char *name, mode_t mode);
++int qemu_win32_renameat(int odirfd, const char *oname,
++                        int ndirfd, const char *nname);
++int qemu_win32_utimensat(int dirfd, const char *name,
++                         const struct timespec *times, int flags);
++int qemu_win32_unlinkat(int dirfd, const char *name, int flags);
++int qemu_win32_futimens(int fd, const struct timespec *times);
++ssize_t qemu_preadv(int fd, const struct iovec *iov, int iovcnt, off_t offset);
++ssize_t qemu_pwritev(int fd, const struct iovec *iov, int iovcnt, off_t offset);
++int qemu_fstatfs(int fd, struct statfs *stbuf);
++int qemu_ftruncate_9p(int fd, off_t size);
++int fchownat(int dirfd, const char *name, uid_t uid, gid_t gid, int flags);
++int symlinkat(const char *target, int dirfd, const char *linkpath);
++ssize_t readlinkat(int dirfd, const char *name, char *buf, size_t bufsz);
++int linkat(int olddirfd, const char *oldpath,
++           int newdirfd, const char *newpath, int flags);
++int fchmod(int fd, mode_t mode);
++
++#define qemu_openat     qemu_win32_openat
++#define qemu_fstat      qemu_win32_fstat
++#define qemu_fstatat    qemu_win32_fstatat
++#define qemu_mkdirat    qemu_win32_mkdirat
++#define qemu_renameat   qemu_win32_renameat
++#define qemu_utimensat  qemu_win32_utimensat
++#define qemu_unlinkat   qemu_win32_unlinkat
++#define qemu_futimens   qemu_win32_futimens
++#else
+ #define qemu_openat     openat
+ #define qemu_fstat      fstat
+ #define qemu_fstatat    fstatat
+@@ -113,6 +209,7 @@
+ #define qemu_utimensat  utimensat
+ #define qemu_unlinkat   unlinkat
+ #define qemu_futimens   futimens
++#endif
+ 
+ static inline void close_preserve_errno(int fd)
+ {
+@@ -155,22 +252,30 @@
+ 
+ static inline int openat_dir(int dirfd, const char *name)
+ {
++#ifdef CONFIG_WIN32
++    return qemu_openat(dirfd, name,
++                       O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_PATH_9P_UTIL, 0);
++#else
+     return qemu_openat(dirfd, name,
+                        O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_PATH_9P_UTIL);
++#endif
+ }
+ 
+ static inline int openat_file(int dirfd, const char *name, int flags,
+                               mode_t mode)
+ {
+-    int fd, serrno, ret;
++    int fd;
++#ifndef CONFIG_WIN32
++    int serrno, ret;
++#endif
+ 
+-#if !defined(CONFIG_DARWIN) && !defined(CONFIG_FREEBSD)
++#if !defined(CONFIG_DARWIN) && !defined(CONFIG_FREEBSD) && !defined(CONFIG_WIN32)
+ again:
+ #endif
+     fd = qemu_openat(dirfd, name, flags | O_NOFOLLOW | O_NOCTTY | O_NONBLOCK,
+                      mode);
+     if (fd == -1) {
+-#if !defined(CONFIG_DARWIN) && !defined(CONFIG_FREEBSD)
++#if !defined(CONFIG_DARWIN) && !defined(CONFIG_FREEBSD) && !defined(CONFIG_WIN32)
+         if (errno == EPERM && (flags & O_NOATIME)) {
+             /*
+              * The client passed O_NOATIME but we lack permissions to honor it.
+@@ -198,6 +303,7 @@
+             return -1;
+         }
+ 
++#ifndef CONFIG_WIN32
+         serrno = errno;
+         /*
+          * O_NONBLOCK was only needed to open the file. Let's drop it. We don't
+@@ -207,6 +313,7 @@
+         ret = fcntl(fd, F_SETFL, flags);
+         assert(!ret);
+         errno = serrno;
++#endif
+     }
+     return fd;
+ }
+--- a/hw/9pfs/9p.c
++++ b/hw/9pfs/9p.c
+@@ -137,11 +137,13 @@
+         { P9_DOTL_APPEND, O_APPEND },
+         { P9_DOTL_NONBLOCK, O_NONBLOCK } ,
+         { P9_DOTL_DSYNC, O_DSYNC },
++#ifndef CONFIG_WIN32
+         { P9_DOTL_FASYNC, FASYNC },
+-#if !defined(CONFIG_DARWIN) && !defined(CONFIG_FREEBSD)
++#endif
++#if !defined(CONFIG_DARWIN) && !defined(CONFIG_FREEBSD) && !defined(CONFIG_WIN32)
+         { P9_DOTL_NOATIME, O_NOATIME },
+ #endif
+-#ifndef CONFIG_DARWIN
++#if !defined(CONFIG_DARWIN) && !defined(CONFIG_WIN32)
+         /*
+          *  On Darwin, we could map to F_NOCACHE, which is
+          *  similar, but doesn't quite have the same
+@@ -181,8 +183,12 @@
+      * Filter the client open flags
+      */
+     flags = dotl_to_open_flags(oflags);
++#ifdef CONFIG_WIN32
++    flags &= ~(O_NOCTTY | O_CREAT);
++#else
+     flags &= ~(O_NOCTTY | O_ASYNC | O_CREAT);
+-#ifndef CONFIG_DARWIN
++#endif
++#if !defined(CONFIG_DARWIN) && !defined(CONFIG_WIN32)
+     /*
+      * Ignore direct disk access hint until the server supports it.
+      */
+@@ -4194,6 +4200,8 @@
+  * So, a limit of 64k seems reasonable here too.
+  */
+ #define P9_XATTR_SIZE_MAX 65536
++#elif defined(CONFIG_WIN32)
++#define P9_XATTR_SIZE_MAX 65536
+ #else
+ #error Missing definition for P9_XATTR_SIZE_MAX for this host system
+ #endif
+@@ -4577,6 +4585,19 @@
+ 
+ static void __attribute__((__constructor__)) v9fs_set_fd_limit(void)
+ {
++#ifdef CONFIG_WIN32
++    int max_fds;
++
++    if (_setmaxstdio(8192) < 0) {
++        _setmaxstdio(2048);
++    }
++    max_fds = _getmaxstdio();
++    if (max_fds <= 0) {
++        max_fds = 512;
++    }
++    open_fd_hw = max_fds - MIN(400, max_fds / 3);
++    open_fd_rc = max_fds / 2;
++#else
+     struct rlimit rlim;
+     if (getrlimit(RLIMIT_NOFILE, &rlim) < 0) {
+         error_report("Failed to get the resource limit");
+@@ -4584,4 +4605,5 @@
+     }
+     open_fd_hw = rlim.rlim_cur - MIN(400, rlim.rlim_cur / 3);
+     open_fd_rc = rlim.rlim_cur / 2;
++#endif
+ }
+--- a/hw/9pfs/9p-local.c
++++ b/hw/9pfs/9p-local.c
+@@ -21,11 +21,13 @@
+ #include "9p-xattr.h"
+ #include "9p-util.h"
+ #include "fsdev/qemu-fsdev.h"   /* local_ops */
++#ifndef CONFIG_WIN32
+ #include <arpa/inet.h>
+ #include <pwd.h>
+ #include <grp.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
++#endif
+ #include "qemu/xattr.h"
+ #include "qapi/error.h"
+ #include "qemu/bswap.h"
+@@ -39,7 +41,9 @@
+ #include <linux/magic.h>
+ #endif
+ #endif
++#ifndef CONFIG_WIN32
+ #include <sys/ioctl.h>
++#endif
+ 
+ #ifndef XFS_SUPER_MAGIC
+ #define XFS_SUPER_MAGIC  0x58465342
+@@ -386,7 +390,7 @@
+     }
+ 
+     /* Now we handle racing symlinks. */
+-    ret = fstat(fd, &stbuf);
++    ret = qemu_fstat(fd, &stbuf);
+     if (!ret) {
+         if (S_ISLNK(stbuf.st_mode)) {
+             errno = ELOOP;
+@@ -597,7 +601,9 @@
+                             const struct iovec *iov,
+                             int iovcnt, off_t offset)
+ {
+-#ifdef CONFIG_PREADV
++#ifdef CONFIG_WIN32
++    return qemu_preadv(fs->fd, iov, iovcnt, offset);
++#elif defined(CONFIG_PREADV)
+     return preadv(fs->fd, iov, iovcnt, offset);
+ #else
+     int err = lseek(fs->fd, offset, SEEK_SET);
+@@ -614,7 +620,9 @@
+                              int iovcnt, off_t offset)
+ {
+     ssize_t ret;
+-#ifdef CONFIG_PREADV
++#ifdef CONFIG_WIN32
++    ret = qemu_pwritev(fs->fd, iov, iovcnt, offset);
++#elif defined(CONFIG_PREADV)
+     ret = pwritev(fs->fd, iov, iovcnt, offset);
+ #else
+     int err = lseek(fs->fd, offset, SEEK_SET);
+@@ -788,7 +796,7 @@
+ {
+     int err, fd = local_fid_fd(fid_type, fs);
+ 
+-    err = fstat(fd, stbuf);
++    err = qemu_fstat(fd, stbuf);
+     if (err) {
+         return err;
+     }
+@@ -936,6 +944,12 @@
+         }
+     } else if (fs_ctx->export_flags & V9FS_SM_PASSTHROUGH ||
+                fs_ctx->export_flags & V9FS_SM_NONE) {
++#ifdef CONFIG_WIN32
++        if (qemu_win32_symlink_escapes(dir_path->data, oldpath)) {
++            errno = EACCES;
++            goto out;
++        }
++#endif
+         err = symlinkat(oldpath, dirfd, name);
+         if (err) {
+             goto out;
+@@ -1045,7 +1059,11 @@
+     if (fd == -1) {
+         return -1;
+     }
++#ifdef CONFIG_WIN32
++    ret = qemu_ftruncate_9p(fd, size);
++#else
+     ret = ftruncate(fd, size);
++#endif
+     close_preserve_errno(fd);
+     return ret;
+ }
+@@ -1055,7 +1073,11 @@
+ {
+     int fd = local_fid_fd(fid_type, fs);
+ 
++#ifdef CONFIG_WIN32
++    return qemu_ftruncate_9p(fd, size);
++#else
+     return ftruncate(fd, size);
++#endif
+ }
+ 
+ static int local_chown(FsContext *fs_ctx, V9fsPath *fs_path, FsCred *credp)
+@@ -1211,7 +1233,11 @@
+     if (fd == -1) {
+         return -1;
+     }
++#ifdef CONFIG_WIN32
++    ret = qemu_fstatfs(fd, stbuf);
++#else
+     ret = fstatfs(fd, stbuf);
++#endif
+     close_preserve_errno(fd);
+     return ret;
+ }
+@@ -1471,7 +1497,11 @@
+ {
+     LocalData *data = g_malloc(sizeof(*data));
+ 
++#ifdef CONFIG_WIN32
++    data->mountfd = qemu_open_root(ctx->fs_root);
++#else
+     data->mountfd = open(ctx->fs_root, O_DIRECTORY | O_RDONLY);
++#endif
+     if (data->mountfd == -1) {
+         error_setg_file_open(errp, errno, ctx->fs_root);
+         goto err;
+@@ -1560,6 +1590,15 @@
+         return -1;
+     }
+ 
++#ifdef CONFIG_WIN32
++    if (fse->export_flags & (V9FS_SM_PASSTHROUGH | V9FS_SM_MAPPED)) {
++        error_setg(errp, "security_model '%s' is not supported on Windows; "
++                   "use security_model=none or security_model=mapped-file",
++                   sec_model);
++        return -1;
++    }
++#endif
++
+     if (multidevs) {
+         if (!strcmp(multidevs, "remap")) {
+             fse->export_flags &= ~V9FS_FORBID_MULTIDEVS;
+--- a/tests/qtest/libqos/meson.build
++++ b/tests/qtest/libqos/meson.build
+@@ -66,7 +66,7 @@
+         'qos-smmuv3.c',
+ )
+ 
+-if have_virtfs
++if have_virtfs and host_os != 'windows'
+   libqos_srcs += files('virtio-9p.c', 'virtio-9p-client.c')
+ endif
+ 
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -383,7 +383,7 @@
+ if host_os != 'windows'
+   qos_test_ss.add(files('e1000e-test.c'))
+ endif
+-if have_virtfs
++if have_virtfs and host_os != 'windows'
+   qos_test_ss.add(files('virtio-9p-test.c'))
+   qos_test_ss.add(files('virtio-9p-race-test.c'))
+ endif
+--- a/hw/9pfs/9p-win32.h
++++ b/hw/9pfs/9p-win32.h
+@@ -0,0 +1,196 @@
++/*
++ * 9p Win32 compatibility definitions
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#ifndef QEMU_9P_WIN32_H
++#define QEMU_9P_WIN32_H
++
++#ifdef CONFIG_WIN32
++
++#include <stdint.h>
++#include <sys/types.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <fcntl.h>
++#include <errno.h>
++
++#ifndef uid_t
++typedef uint32_t uid_t;
++#endif
++#ifndef gid_t
++typedef uint32_t gid_t;
++#endif
++
++#ifndef S_IFLNK
++#define S_IFLNK     0120000
++#endif
++#ifndef S_IFSOCK
++#define S_IFSOCK    0140000
++#endif
++#ifndef S_ISLNK
++#define S_ISLNK(m)  (((m) & S_IFMT) == S_IFLNK)
++#endif
++#ifndef S_ISSOCK
++#define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
++#endif
++#ifndef S_ISUID
++#define S_ISUID     0004000
++#endif
++#ifndef S_ISGID
++#define S_ISGID     0002000
++#endif
++#ifndef S_ISVTX
++#define S_ISVTX     0001000
++#endif
++
++#ifndef major
++#define major(dev)       ((unsigned int)(((uint64_t)(dev) >> 8) & 0xfff))
++#endif
++#ifndef minor
++#define minor(dev)       ((unsigned int)((uint64_t)(dev) & 0xff))
++#endif
++#ifndef makedev
++#define makedev(ma, mi)  ((dev_t)((((uint64_t)(ma) & 0xfff) << 8) | ((uint64_t)(mi) & 0xff)))
++#endif
++
++#ifndef NAME_MAX
++#define NAME_MAX 255
++#endif
++
++#ifndef AT_SYMLINK_NOFOLLOW
++#define AT_SYMLINK_NOFOLLOW 0x100
++#endif
++#ifndef AT_REMOVEDIR
++#define AT_REMOVEDIR 0x200
++#endif
++
++#ifndef UTIME_NOW
++#define UTIME_NOW  ((1l << 30) - 1l)
++#endif
++#ifndef UTIME_OMIT
++#define UTIME_OMIT ((1l << 30) - 2l)
++#endif
++
++/*
++ * High non-colliding open flags for MinGW UCRT64 (whose _O_* values stop
++ * at 0x40000).
++ */
++#ifndef O_DIRECTORY
++#define O_DIRECTORY 0x00100000
++#endif
++#ifndef O_NOFOLLOW
++#define O_NOFOLLOW  0x00200000
++#endif
++#ifndef O_NONBLOCK
++#define O_NONBLOCK  0x00400000
++#endif
++#ifndef O_NOCTTY
++#define O_NOCTTY    0x00800000
++#endif
++#ifndef O_DSYNC
++#define O_DSYNC     0x01000000
++#endif
++#ifndef O_SYNC
++#define O_SYNC      0x02000000
++#endif
++#ifndef O_LARGEFILE
++#define O_LARGEFILE 0x04000000
++#endif
++#ifndef O_CLOEXEC
++#define O_CLOEXEC   0x08000000
++#endif
++
++#ifndef DT_UNKNOWN
++#define DT_UNKNOWN 0
++#define DT_FIFO    1
++#define DT_CHR     2
++#define DT_DIR     4
++#define DT_BLK     6
++#define DT_REG     8
++#define DT_LNK     10
++#define DT_SOCK    12
++#endif
++
++typedef struct {
++    int __val[2];
++} qemu_fsid_t;
++
++struct statfs {
++    uint64_t f_type;
++    uint64_t f_bsize;
++    uint64_t f_blocks;
++    uint64_t f_bfree;
++    uint64_t f_bavail;
++    uint64_t f_files;
++    uint64_t f_ffree;
++    qemu_fsid_t f_fsid;
++    uint64_t f_namelen;
++};
++
++/*
++ * MinGW's struct stat uses a 16-bit st_ino that is always zero, which
++ * breaks 9p QID/inode uniqueness. Replace struct stat within 9pfs with a
++ * 64-bit layout populated from BY_HANDLE_FILE_INFORMATION and FILE_BASIC_INFO.
++ */
++struct qemu_stat {
++    uint64_t st_dev;
++    uint64_t st_ino;
++    mode_t   st_mode;
++    uint32_t st_nlink;
++    uid_t    st_uid;
++    gid_t    st_gid;
++    uint64_t st_rdev;
++    int64_t  st_size;
++    int64_t  st_blksize;
++    int64_t  st_blocks;
++    time_t   st_atime;
++    time_t   st_mtime;
++    time_t   st_ctime;
++    struct timespec st_atim;
++    struct timespec st_mtim;
++    struct timespec st_ctim;
++};
++
++struct qemu_dirent {
++    uint64_t d_ino;
++    off_t    d_off;
++    unsigned char d_type;
++    char     d_name[256];
++};
++
++typedef struct QemuWin32Dir {
++    int fd;
++    size_t count;
++    size_t cap;
++    size_t pos;
++    struct qemu_dirent *entries;
++} QemuWin32Dir;
++
++/* Include headers that declare struct stat/dirent before remapping them. */
++#include <dirent.h>
++#include <utime.h>
++
++#define stat      qemu_stat
++#define dirent    qemu_dirent
++#define DIR       QemuWin32Dir
++#define fdopendir qemu_win32_fdopendir
++#define closedir  qemu_win32_closedir
++#define readdir   qemu_win32_readdir
++#define rewinddir qemu_win32_rewinddir
++#define telldir   qemu_win32_telldir
++#define seekdir   qemu_win32_seekdir
++#define dirfd     qemu_win32_dirfd
++
++QemuWin32Dir *qemu_win32_fdopendir(int fd);
++int qemu_win32_closedir(QemuWin32Dir *dir);
++struct qemu_dirent *qemu_win32_readdir(QemuWin32Dir *dir);
++void qemu_win32_rewinddir(QemuWin32Dir *dir);
++off_t qemu_win32_telldir(QemuWin32Dir *dir);
++void qemu_win32_seekdir(QemuWin32Dir *dir, off_t off);
++int qemu_win32_dirfd(QemuWin32Dir *dir);
++
++#endif /* CONFIG_WIN32 */
++#endif /* QEMU_9P_WIN32_H */
+--- a/hw/9pfs/9p-util-win32.c
++++ b/hw/9pfs/9p-util-win32.c
+@@ -0,0 +1,1672 @@
++/*
++ * 9p utilities (Win32 implementation)
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include <io.h>
++#include <winioctl.h>
++#include <winternl.h>
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "fsdev/file-op-9p.h"
++#include "9p-util.h"
++
++#ifndef IO_REPARSE_TAG_SYMLINK
++#define IO_REPARSE_TAG_SYMLINK 0xA000000CL
++#endif
++#ifndef IO_REPARSE_TAG_MOUNT_POINT
++#define IO_REPARSE_TAG_MOUNT_POINT 0xA0000003L
++#endif
++#ifndef SYMLINK_FLAG_RELATIVE
++#define SYMLINK_FLAG_RELATIVE 1
++#endif
++#ifndef SYMBOLIC_LINK_FLAG_DIRECTORY
++#define SYMBOLIC_LINK_FLAG_DIRECTORY 0x1
++#endif
++#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
++#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
++#endif
++#ifndef FILE_DISPOSITION_FLAG_DELETE
++#define FILE_DISPOSITION_FLAG_DELETE 0x00000001
++#endif
++#ifndef FILE_DISPOSITION_FLAG_POSIX_SEMANTICS
++#define FILE_DISPOSITION_FLAG_POSIX_SEMANTICS 0x00000002
++#endif
++#ifndef FILE_RENAME_FLAG_REPLACE_IF_EXISTS
++#define FILE_RENAME_FLAG_REPLACE_IF_EXISTS 0x00000001
++#endif
++#ifndef FILE_RENAME_FLAG_POSIX_SEMANTICS
++#define FILE_RENAME_FLAG_POSIX_SEMANTICS 0x00000002
++#endif
++#ifndef FileDispositionInfoEx
++#define FileDispositionInfoEx ((FILE_INFO_BY_HANDLE_CLASS)21)
++#endif
++#ifndef FileRenameInfoEx
++#define FileRenameInfoEx ((FILE_INFO_BY_HANDLE_CLASS)22)
++#endif
++#ifndef FileIdBothDirectoryInformation
++#define FileIdBothDirectoryInformation ((FILE_INFORMATION_CLASS)37)
++#endif
++#ifndef STATUS_NO_MORE_FILES
++#define STATUS_NO_MORE_FILES ((NTSTATUS)0x80000006L)
++#endif
++#ifndef NTFS_SB_MAGIC
++#define NTFS_SB_MAGIC 0x5346544eULL
++#endif
++
++typedef struct {
++    ULONG Flags;
++} QemuFileDispositionInfoEx;
++
++typedef struct {
++    ULONG Flags;
++    HANDLE RootDirectory;
++    ULONG FileNameLength;
++    WCHAR FileName[1];
++} QemuFileRenameInfoEx;
++
++typedef struct {
++    ULONG ReparseTag;
++    USHORT ReparseDataLength;
++    USHORT Reserved;
++    union {
++        struct {
++            USHORT SubstituteNameOffset;
++            USHORT SubstituteNameLength;
++            USHORT PrintNameOffset;
++            USHORT PrintNameLength;
++            ULONG Flags;
++            WCHAR PathBuffer[1];
++        } SymbolicLinkReparseBuffer;
++        struct {
++            USHORT SubstituteNameOffset;
++            USHORT SubstituteNameLength;
++            USHORT PrintNameOffset;
++            USHORT PrintNameLength;
++            WCHAR PathBuffer[1];
++        } MountPointReparseBuffer;
++    };
++} QemuReparseDataBuffer;
++
++typedef struct {
++    ULONG NextEntryOffset;
++    ULONG FileIndex;
++    LARGE_INTEGER CreationTime;
++    LARGE_INTEGER LastAccessTime;
++    LARGE_INTEGER LastWriteTime;
++    LARGE_INTEGER ChangeTime;
++    LARGE_INTEGER EndOfFile;
++    LARGE_INTEGER AllocationSize;
++    ULONG FileAttributes;
++    ULONG FileNameLength;
++    ULONG EaSize;
++    CCHAR ShortNameLength;
++    WCHAR ShortName[12];
++    LARGE_INTEGER FileId;
++    WCHAR FileName[1];
++} QemuFileIdBothDirInfo;
++
++typedef NTSTATUS (NTAPI *NtQueryDirectoryFileFn)(
++    HANDLE FileHandle,
++    HANDLE Event,
++    PIO_APC_ROUTINE ApcRoutine,
++    PVOID ApcContext,
++    PIO_STATUS_BLOCK IoStatusBlock,
++    PVOID FileInformation,
++    ULONG Length,
++    FILE_INFORMATION_CLASS FileInformationClass,
++    BOOLEAN ReturnSingleEntry,
++    PUNICODE_STRING FileName,
++    BOOLEAN RestartScan);
++
++static NtQueryDirectoryFileFn load_nt_query_dir(void)
++{
++    static NtQueryDirectoryFileFn fn;
++    static int loaded;
++
++    if (!loaded) {
++        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
++        if (ntdll) {
++            fn = (NtQueryDirectoryFileFn)(void *)GetProcAddress(
++                ntdll, "NtQueryDirectoryFile");
++        }
++        loaded = 1;
++    }
++    return fn;
++}
++
++static int win32_err_to_errno(DWORD err)
++{
++    switch (err) {
++    case ERROR_SUCCESS:
++        return 0;
++    case ERROR_FILE_NOT_FOUND:
++    case ERROR_PATH_NOT_FOUND:
++    case ERROR_INVALID_DRIVE:
++    case ERROR_BAD_NETPATH:
++    case ERROR_BAD_NET_NAME:
++        return ENOENT;
++    case ERROR_ACCESS_DENIED:
++    case ERROR_SHARING_VIOLATION:
++    case ERROR_LOCK_VIOLATION:
++    case ERROR_WRITE_PROTECT:
++    case ERROR_CANNOT_MAKE:
++    case ERROR_PRIVILEGE_NOT_HELD:
++        return EACCES;
++    case ERROR_FILE_EXISTS:
++    case ERROR_ALREADY_EXISTS:
++        return EEXIST;
++    case ERROR_DIR_NOT_EMPTY:
++        return ENOTEMPTY;
++    case ERROR_DIRECTORY:
++        return ENOTDIR;
++    case ERROR_NOT_SAME_DEVICE:
++        return EXDEV;
++    case ERROR_DISK_FULL:
++    case ERROR_HANDLE_DISK_FULL:
++        return ENOSPC;
++    case ERROR_INVALID_HANDLE:
++        return EBADF;
++    case ERROR_TOO_MANY_OPEN_FILES:
++        return EMFILE;
++    case ERROR_NOT_ENOUGH_MEMORY:
++    case ERROR_OUTOFMEMORY:
++        return ENOMEM;
++    case ERROR_FILENAME_EXCED_RANGE:
++    case ERROR_BUFFER_OVERFLOW:
++        return ENAMETOOLONG;
++    case ERROR_INVALID_NAME:
++    case ERROR_BAD_PATHNAME:
++    case ERROR_INVALID_PARAMETER:
++        return EINVAL;
++    case ERROR_NOT_SUPPORTED:
++    case ERROR_CALL_NOT_IMPLEMENTED:
++        return ENOTSUP;
++    case ERROR_CANT_RESOLVE_FILENAME:
++        return ELOOP;
++    case ERROR_BROKEN_PIPE:
++    case ERROR_NO_DATA:
++        return EPIPE;
++    case ERROR_SEEK:
++    case ERROR_NEGATIVE_SEEK:
++        return EINVAL;
++    default:
++        return EIO;
++    }
++}
++
++static WCHAR *utf8_to_wide(const char *s)
++{
++    int len = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
++    WCHAR *w;
++
++    if (len <= 0) {
++        errno = EINVAL;
++        return NULL;
++    }
++    w = g_new(WCHAR, len);
++    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, len) <= 0) {
++        g_free(w);
++        errno = EINVAL;
++        return NULL;
++    }
++    return w;
++}
++
++static char *wide_to_utf8_len(const WCHAR *w, int wlen)
++{
++    int len = WideCharToMultiByte(CP_UTF8, 0, w, wlen, NULL, 0, NULL, NULL);
++    char *s;
++
++    if (len < 0) {
++        return NULL;
++    }
++    s = g_malloc(len + 1);
++    if (len > 0 &&
++        WideCharToMultiByte(CP_UTF8, 0, w, wlen, s, len, NULL, NULL) <= 0) {
++        g_free(s);
++        return NULL;
++    }
++    s[len] = '\0';
++    return s;
++}
++
++static void filetime_to_timespec(const FILETIME *ft, struct timespec *ts)
++{
++    uint64_t t = ((uint64_t)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
++    const uint64_t epoch_diff = 116444736000000000ULL;
++
++    if (t < epoch_diff) {
++        ts->tv_sec = 0;
++        ts->tv_nsec = 0;
++        return;
++    }
++    t -= epoch_diff;
++    ts->tv_sec = (time_t)(t / 10000000ULL);
++    ts->tv_nsec = (long)((t % 10000000ULL) * 100ULL);
++}
++
++static void timespec_to_filetime(const struct timespec *ts, FILETIME *ft)
++{
++    const uint64_t epoch_diff = 116444736000000000ULL;
++    uint64_t t = epoch_diff +
++                 (uint64_t)ts->tv_sec * 10000000ULL +
++                 (uint64_t)(ts->tv_nsec / 100ULL);
++
++    ft->dwLowDateTime = (DWORD)(t & 0xffffffffULL);
++    ft->dwHighDateTime = (DWORD)(t >> 32);
++}
++
++static bool win32_valid_component(const char *name)
++{
++    size_t len, base_len;
++    const char *p, *dot;
++    char upper[16];
++
++    if (!name || !name[0]) {
++        return false;
++    }
++    if (!strcmp(name, ".") || !strcmp(name, "..")) {
++        return false;
++    }
++    len = strlen(name);
++    if (name[len - 1] == '.' || name[len - 1] == ' ') {
++        return false;
++    }
++    for (p = name; *p; p++) {
++        unsigned char c = (unsigned char)*p;
++        if (c < 0x20 || c == 0x7f || strchr("/\\:<>\"|?*", c)) {
++            return false;
++        }
++    }
++    dot = strchr(name, '.');
++    base_len = dot ? (size_t)(dot - name) : len;
++    while (base_len > 0 && name[base_len - 1] == ' ') {
++        base_len--;
++    }
++    if (base_len < sizeof(upper)) {
++        size_t i;
++        for (i = 0; i < base_len; i++) {
++            upper[i] = g_ascii_toupper(name[i]);
++        }
++        upper[base_len] = '\0';
++        if (!strcmp(upper, "CON") || !strcmp(upper, "PRN") ||
++            !strcmp(upper, "AUX") || !strcmp(upper, "NUL") ||
++            !strcmp(upper, "CONIN$") || !strcmp(upper, "CONOUT$")) {
++            return false;
++        }
++        if (base_len == 4 &&
++            (!strncmp(upper, "COM", 3) || !strncmp(upper, "LPT", 3)) &&
++            upper[3] >= '0' && upper[3] <= '9') {
++            return false;
++        }
++    }
++    return true;
++}
++
++bool qemu_win32_symlink_escapes(const char *dir_rel, const char *target)
++{
++    int depth = 0;
++    const char *p;
++    bool leading = true;
++
++    if (!target || !target[0]) {
++        return true;
++    }
++    if (target[0] == '/' || target[0] == '\\' ||
++        (g_ascii_isalpha(target[0]) && target[1] == ':')) {
++        return true;
++    }
++    if (dir_rel && dir_rel[0] && strcmp(dir_rel, ".") != 0) {
++        p = dir_rel;
++        while (*p) {
++            const char *sep;
++            size_t seg_len;
++            while (*p == '/' || *p == '\\') {
++                p++;
++            }
++            if (!*p) {
++                break;
++            }
++            sep = p;
++            while (*sep && *sep != '/' && *sep != '\\') {
++                sep++;
++            }
++            seg_len = (size_t)(sep - p);
++            if (seg_len == 2 && p[0] == '.' && p[1] == '.') {
++                return true;
++            }
++            if (!(seg_len == 1 && p[0] == '.')) {
++                depth++;
++            }
++            p = sep;
++        }
++    }
++    p = target;
++    while (*p) {
++        const char *sep = p;
++        size_t seg_len;
++        while (*sep && *sep != '/' && *sep != '\\') {
++            sep++;
++        }
++        seg_len = (size_t)(sep - p);
++        if (seg_len == 2 && p[0] == '.' && p[1] == '.') {
++            if (!leading || --depth < 0) {
++                return true;
++            }
++        } else if (seg_len > 0 && !(seg_len == 1 && p[0] == '.')) {
++            leading = false;
++        }
++        p = *sep ? sep + 1 : sep;
++    }
++    return false;
++}
++
++static HANDLE win32_fd_handle(int fd)
++{
++    intptr_t h;
++
++    if (fd < 0) {
++        errno = EBADF;
++        return INVALID_HANDLE_VALUE;
++    }
++    h = _get_osfhandle(fd);
++    if (h == -1) {
++        errno = EBADF;
++        return INVALID_HANDLE_VALUE;
++    }
++    return (HANDLE)h;
++}
++
++static WCHAR *win32_handle_path(HANDLE h)
++{
++    DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, VOLUME_NAME_DOS);
++    WCHAR *buf;
++    DWORD got;
++
++    if (need == 0) {
++        errno = win32_err_to_errno(GetLastError());
++        return NULL;
++    }
++    buf = g_new(WCHAR, need + 1);
++    got = GetFinalPathNameByHandleW(h, buf, need + 1, VOLUME_NAME_DOS);
++    if (got == 0 || got > need) {
++        g_free(buf);
++        errno = win32_err_to_errno(GetLastError());
++        return NULL;
++    }
++    return buf;
++}
++
++static WCHAR *win32_resolve_at(int dirfd, const char *name, bool *is_dot)
++{
++    HANDLE dirh = win32_fd_handle(dirfd);
++    WCHAR *parent, *wname, *full;
++    size_t plen;
++
++    if (dirh == INVALID_HANDLE_VALUE) {
++        return NULL;
++    }
++    if (!name || !name[0]) {
++        errno = EINVAL;
++        return NULL;
++    }
++    parent = win32_handle_path(dirh);
++    if (!parent) {
++        return NULL;
++    }
++    if (!strcmp(name, ".")) {
++        if (is_dot) {
++            *is_dot = true;
++        }
++        return parent;
++    }
++    if (is_dot) {
++        *is_dot = false;
++    }
++    if (!win32_valid_component(name)) {
++        g_free(parent);
++        errno = EACCES;
++        return NULL;
++    }
++    wname = utf8_to_wide(name);
++    if (!wname) {
++        g_free(parent);
++        return NULL;
++    }
++    plen = wcslen(parent);
++    if (plen > 0 && parent[plen - 1] == L'\\') {
++        full = g_new(WCHAR, plen + wcslen(wname) + 1);
++        wcscpy(full, parent);
++        wcscat(full, wname);
++    } else {
++        full = g_new(WCHAR, plen + 1 + wcslen(wname) + 1);
++        wcscpy(full, parent);
++        full[plen] = L'\\';
++        wcscpy(full + plen + 1, wname);
++    }
++    g_free(parent);
++    g_free(wname);
++    return full;
++}
++
++static WCHAR *win32_extended_path(const char *path)
++{
++    WCHAR *wpath = utf8_to_wide(path);
++    DWORD need, got;
++    WCHAR *abs, *ext;
++
++    if (!wpath) {
++        return NULL;
++    }
++    if (wcsncmp(wpath, L"\\\\?\\", 4) == 0) {
++        return wpath;
++    }
++    need = GetFullPathNameW(wpath, 0, NULL, NULL);
++    if (need == 0) {
++        errno = win32_err_to_errno(GetLastError());
++        g_free(wpath);
++        return NULL;
++    }
++    abs = g_new(WCHAR, need + 1);
++    got = GetFullPathNameW(wpath, need + 1, abs, NULL);
++    g_free(wpath);
++    if (got == 0 || got > need) {
++        errno = win32_err_to_errno(GetLastError());
++        g_free(abs);
++        return NULL;
++    }
++    if (wcsncmp(abs, L"\\\\?\\", 4) == 0) {
++        return abs;
++    }
++    if (abs[0] == L'\\' && abs[1] == L'\\') {
++        ext = g_new(WCHAR, wcslen(abs) + 7);
++        wcscpy(ext, L"\\\\?\\UNC\\");
++        wcscat(ext, abs + 2);
++    } else {
++        ext = g_new(WCHAR, wcslen(abs) + 5);
++        wcscpy(ext, L"\\\\?\\");
++        wcscat(ext, abs);
++    }
++    g_free(abs);
++    return ext;
++}
++
++int qemu_open_root(const char *root_path)
++{
++    WCHAR *wpath = win32_extended_path(root_path);
++    BY_HANDLE_FILE_INFORMATION bhfi;
++    HANDLE h;
++    int fd;
++
++    if (!wpath) {
++        return -1;
++    }
++    /*
++     * Intentionally omit FILE_FLAG_OPEN_REPARSE_POINT so pvm's dynamic
++     * NTFS junction mount slots (mounts/slotN -> target) resolve cleanly
++     * when the 9p device attaches.
++     */
++    h = CreateFileW(wpath,
++                    FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | SYNCHRONIZE,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
++    g_free(wpath);
++    if (h == INVALID_HANDLE_VALUE) {
++        errno = win32_err_to_errno(GetLastError());
++        return -1;
++    }
++    if (!GetFileInformationByHandle(h, &bhfi)) {
++        errno = win32_err_to_errno(GetLastError());
++        CloseHandle(h);
++        return -1;
++    }
++    if (!(bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
++        CloseHandle(h);
++        errno = ENOTDIR;
++        return -1;
++    }
++    fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY);
++    if (fd == -1) {
++        CloseHandle(h);
++        errno = EMFILE;
++        return -1;
++    }
++    return fd;
++}
++
++static bool has_non_exec_ext(const WCHAR *path)
++{
++    const WCHAR *dot = NULL;
++    const WCHAR *p;
++    static const WCHAR *const exts[] = {
++        L".png", L".jpg", L".jpeg", L".gif", L".webp", L".bmp", L".ico",
++        L".svg", L".mp4", L".mkv", L".avi", L".mov", L".webm", L".mp3",
++        L".wav", L".ogg", L".flac", L".m4a", L".pdf", L".doc", L".docx",
++        L".xls", L".xlsx", L".ppt", L".pptx", L".zip", L".tar", L".gz",
++        L".tgz", L".bz2", L".xz", L".zst", L".7z", L".rar", L".woff",
++        L".woff2", L".ttf", L".otf", L".json", L".jsonl", L".yaml", L".yml",
++        L".toml", L".xml", L".csv", L".tsv", L".md", L".rst", L".txt",
++        L".log", L".css", L".scss", L".less", L".html", L".htm", L".map",
++        L".lock", L".go", L".c", L".h", L".cc", L".cpp", L".hpp", L".rs",
++        L".java", L".kt", L".cs", L".zig", L".ts", L".tsx", L".jsx", L".mjs",
++        L".cjs", L".vue", L".svelte", L".sql", L".proto", L".graphql",
++        L".mod", L".sum", L".ini", L".cfg", L".conf", L".env", L".o", L".a",
++        L".d", L".db", L".sqlite", L".sqlite3",
++    };
++    size_t i;
++
++    for (p = path; *p; p++) {
++        if (*p == L'\\' || *p == L'/') {
++            dot = NULL;
++        } else if (*p == L'.') {
++            dot = p;
++        }
++    }
++    if (!dot) {
++        return false;
++    }
++    for (i = 0; i < ARRAY_SIZE(exts); i++) {
++        if (_wcsicmp(dot, exts[i]) == 0) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static bool win32_handle_is_exec(HANDLE h, int64_t size, const WCHAR *wpath)
++{
++    unsigned char buf[4] = {0};
++    DWORD nread = 0;
++    OVERLAPPED ov;
++
++    if (size < 2) {
++        return false;
++    }
++    if (wpath && has_non_exec_ext(wpath)) {
++        return false;
++    }
++    memset(&ov, 0, sizeof(ov));
++    if (!ReadFile(h, buf, sizeof(buf), &nread, &ov)) {
++        return false;
++    }
++    if (nread >= 2 && buf[0] == '#' && buf[1] == '!') {
++        return true;
++    }
++    if (nread == 4 && buf[0] == 0x7f && buf[1] == 'E' &&
++        buf[2] == 'L' && buf[3] == 'F') {
++        return true;
++    }
++    return false;
++}
++
++static int win32_read_reparse_target(HANDLE h, char *buf, size_t bufsz,
++                                     bool *is_relative)
++{
++    unsigned char raw[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
++    QemuReparseDataBuffer *rdb = (QemuReparseDataBuffer *)raw;
++    DWORD bytes = 0;
++    const WCHAR *src;
++    int wlen;
++    char *utf8;
++    size_t len, i;
++
++    if (!DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0,
++                         raw, sizeof(raw), &bytes, NULL)) {
++        errno = win32_err_to_errno(GetLastError());
++        return -1;
++    }
++    if (rdb->ReparseTag != IO_REPARSE_TAG_SYMLINK) {
++        if (is_relative) {
++            *is_relative = false;
++        }
++        errno = EACCES;
++        return -1;
++    }
++    if (!(rdb->SymbolicLinkReparseBuffer.Flags & SYMLINK_FLAG_RELATIVE)) {
++        if (is_relative) {
++            *is_relative = false;
++        }
++        errno = EACCES;
++        return -1;
++    }
++    if (is_relative) {
++        *is_relative = true;
++    }
++    src = (const WCHAR *)((const unsigned char *)
++              rdb->SymbolicLinkReparseBuffer.PathBuffer +
++              rdb->SymbolicLinkReparseBuffer.PrintNameOffset);
++    wlen = rdb->SymbolicLinkReparseBuffer.PrintNameLength / sizeof(WCHAR);
++    if (wlen == 0) {
++        src = (const WCHAR *)((const unsigned char *)
++                  rdb->SymbolicLinkReparseBuffer.PathBuffer +
++                  rdb->SymbolicLinkReparseBuffer.SubstituteNameOffset);
++        wlen = rdb->SymbolicLinkReparseBuffer.SubstituteNameLength / sizeof(WCHAR);
++    }
++    utf8 = wide_to_utf8_len(src, wlen);
++    if (!utf8) {
++        errno = EIO;
++        return -1;
++    }
++    for (i = 0; utf8[i]; i++) {
++        if (utf8[i] == '\\') {
++            utf8[i] = '/';
++        }
++    }
++    len = strlen(utf8);
++    if (buf && bufsz > 0) {
++        size_t copy = MIN(len, bufsz);
++        memcpy(buf, utf8, copy);
++        len = copy;
++    }
++    g_free(utf8);
++    return (int)len;
++}
++
++static uint64_t fnv1a_wide(const WCHAR *s)
++{
++    uint64_t h = 14695981039346656037ULL;
++    const unsigned char *p = (const unsigned char *)s;
++    size_t n = wcslen(s) * sizeof(WCHAR);
++    size_t i;
++
++    for (i = 0; i < n; i++) {
++        h ^= p[i];
++        h *= 1099511628211ULL;
++    }
++    return h ? h : 1;
++}
++
++static int win32_stat_handle(HANDLE h, const WCHAR *wpath,
++                             struct qemu_stat *stbuf)
++{
++    BY_HANDLE_FILE_INFORMATION bhfi;
++    FILE_BASIC_INFO fbi;
++    DWORD attrs;
++    bool is_reparse, is_dir;
++
++    memset(stbuf, 0, sizeof(*stbuf));
++    if (!GetFileInformationByHandle(h, &bhfi)) {
++        errno = win32_err_to_errno(GetLastError());
++        return -1;
++    }
++    attrs = bhfi.dwFileAttributes;
++    is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
++    is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
++
++    stbuf->st_dev = bhfi.dwVolumeSerialNumber;
++    stbuf->st_ino = ((uint64_t)bhfi.nFileIndexHigh << 32) | bhfi.nFileIndexLow;
++    if (stbuf->st_ino == 0) {
++        WCHAR *fp = wpath ? NULL : win32_handle_path(h);
++        const WCHAR *key = wpath ? wpath : fp;
++        if (key) {
++            stbuf->st_ino = fnv1a_wide(key);
++        }
++        g_free(fp);
++    }
++    stbuf->st_nlink = bhfi.nNumberOfLinks ? bhfi.nNumberOfLinks : 1;
++    stbuf->st_uid = 1000;
++    stbuf->st_gid = 1000;
++    stbuf->st_rdev = 0;
++    stbuf->st_blksize = 4096;
++
++    filetime_to_timespec(&bhfi.ftLastAccessTime, &stbuf->st_atim);
++    filetime_to_timespec(&bhfi.ftLastWriteTime, &stbuf->st_mtim);
++    filetime_to_timespec(&bhfi.ftCreationTime, &stbuf->st_ctim);
++    if (GetFileInformationByHandleEx(h, FileBasicInfo, &fbi, sizeof(fbi))) {
++        FILETIME ft;
++        ft.dwLowDateTime = fbi.ChangeTime.LowPart;
++        ft.dwHighDateTime = fbi.ChangeTime.HighPart;
++        if (ft.dwLowDateTime || ft.dwHighDateTime) {
++            filetime_to_timespec(&ft, &stbuf->st_ctim);
++        }
++    }
++    stbuf->st_atime = stbuf->st_atim.tv_sec;
++    stbuf->st_mtime = stbuf->st_mtim.tv_sec;
++    stbuf->st_ctime = stbuf->st_ctim.tv_sec;
++
++    if (is_reparse) {
++        bool rel = false;
++        int tlen = win32_read_reparse_target(h, NULL, 0, &rel);
++        stbuf->st_mode = S_IFLNK | 0777;
++        stbuf->st_size = (rel && tlen > 0) ? tlen : 0;
++    } else if (is_dir) {
++        stbuf->st_mode = S_IFDIR | ((attrs & FILE_ATTRIBUTE_READONLY) ? 0555 : 0755);
++        stbuf->st_size = 0;
++    } else {
++        int64_t size = ((int64_t)bhfi.nFileSizeHigh << 32) | bhfi.nFileSizeLow;
++        mode_t perm = win32_handle_is_exec(h, size, wpath) ? 0755 : 0644;
++        if (attrs & FILE_ATTRIBUTE_READONLY) {
++            perm &= ~0222;
++        }
++        stbuf->st_mode = S_IFREG | perm;
++        stbuf->st_size = size;
++    }
++    stbuf->st_blocks = (stbuf->st_size + 511) / 512;
++    return 0;
++}
++
++int qemu_win32_fstat(int fd, struct qemu_stat *stbuf)
++{
++    HANDLE h = win32_fd_handle(fd);
++    WCHAR *wpath;
++    int ret;
++
++    if (h == INVALID_HANDLE_VALUE) {
++        return -1;
++    }
++    wpath = win32_handle_path(h);
++    ret = win32_stat_handle(h, wpath, stbuf);
++    g_free(wpath);
++    return ret;
++}
++
++int qemu_win32_fstatat(int dirfd, const char *name, struct qemu_stat *stbuf,
++                       int flags)
++{
++    bool is_dot = false;
++    WCHAR *wpath = win32_resolve_at(dirfd, name, &is_dot);
++    DWORD file_flags = FILE_FLAG_BACKUP_SEMANTICS;
++    DWORD access = FILE_READ_ATTRIBUTES;
++    HANDLE h;
++    int ret;
++
++    if (!wpath) {
++        return -1;
++    }
++    if ((flags & AT_SYMLINK_NOFOLLOW) && !is_dot) {
++        file_flags |= FILE_FLAG_OPEN_REPARSE_POINT;
++    }
++    if (!has_non_exec_ext(wpath)) {
++        access |= FILE_READ_DATA;
++    }
++    h = CreateFileW(wpath, access,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    NULL, OPEN_EXISTING, file_flags, NULL);
++    if (h == INVALID_HANDLE_VALUE && access != FILE_READ_ATTRIBUTES) {
++        h = CreateFileW(wpath, FILE_READ_ATTRIBUTES,
++                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                        NULL, OPEN_EXISTING, file_flags, NULL);
++    }
++    if (h == INVALID_HANDLE_VALUE) {
++        errno = win32_err_to_errno(GetLastError());
++        g_free(wpath);
++        return -1;
++    }
++    ret = win32_stat_handle(h, wpath, stbuf);
++    CloseHandle(h);
++    g_free(wpath);
++    return ret;
++}
++
++int qemu_win32_openat(int dirfd, const char *name, int flags, mode_t mode)
++{
++    bool is_dot = false;
++    WCHAR *wpath = win32_resolve_at(dirfd, name, &is_dot);
++    DWORD access = 0, disp = OPEN_EXISTING, attr = FILE_FLAG_BACKUP_SEMANTICS;
++    BY_HANDLE_FILE_INFORMATION bhfi;
++    int accmode = flags & O_ACCMODE;
++    int crt_flags = _O_BINARY;
++    HANDLE h;
++    int fd;
++
++    if (!wpath) {
++        return -1;
++    }
++    if (accmode == O_RDONLY) {
++        access = GENERIC_READ;
++        crt_flags |= _O_RDONLY;
++    } else if (accmode == O_WRONLY) {
++        access = GENERIC_WRITE;
++        crt_flags |= _O_WRONLY;
++    } else if (accmode == O_RDWR) {
++        access = GENERIC_READ | GENERIC_WRITE;
++        crt_flags |= _O_RDWR;
++    }
++    if (flags & O_APPEND) {
++        crt_flags |= _O_APPEND;
++    }
++    /* Read-only directory opens work with FILE_LIST_DIRECTORY + attributes. */
++    if (flags & O_DIRECTORY) {
++        access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
++        crt_flags = _O_RDONLY | _O_BINARY;
++    }
++    if (flags & O_CREAT) {
++        if (flags & O_EXCL) {
++            disp = CREATE_NEW;
++        } else if (flags & O_TRUNC) {
++            disp = CREATE_ALWAYS;
++        } else {
++            disp = OPEN_ALWAYS;
++        }
++    } else if (flags & O_TRUNC) {
++        disp = TRUNCATE_EXISTING;
++    }
++    if ((flags & O_NOFOLLOW) && !is_dot) {
++        attr |= FILE_FLAG_OPEN_REPARSE_POINT;
++    }
++
++    h = CreateFileW(wpath, access | FILE_READ_ATTRIBUTES,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    NULL, disp, attr, NULL);
++    if (h == INVALID_HANDLE_VALUE && accmode == O_RDONLY &&
++        !(flags & (O_CREAT | O_TRUNC | O_DIRECTORY))) {
++        /* Fallback for directory opens without O_DIRECTORY (e.g. statfs). */
++        DWORD err = GetLastError();
++        if (err == ERROR_ACCESS_DENIED) {
++            h = CreateFileW(wpath,
++                            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
++                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                            NULL, OPEN_EXISTING, attr, NULL);
++        } else {
++            SetLastError(err);
++        }
++    }
++    if (h == INVALID_HANDLE_VALUE) {
++        errno = win32_err_to_errno(GetLastError());
++        g_free(wpath);
++        return -1;
++    }
++    if (!GetFileInformationByHandle(h, &bhfi)) {
++        errno = win32_err_to_errno(GetLastError());
++        CloseHandle(h);
++        g_free(wpath);
++        return -1;
++    }
++    if ((flags & O_NOFOLLOW) && !is_dot &&
++        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
++        CloseHandle(h);
++        g_free(wpath);
++        errno = ELOOP;
++        return -1;
++    }
++    if ((flags & O_DIRECTORY) &&
++        !(bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
++        CloseHandle(h);
++        g_free(wpath);
++        errno = ENOTDIR;
++        return -1;
++    }
++    if ((bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
++        (accmode != O_RDONLY || (flags & (O_CREAT | O_TRUNC)))) {
++        CloseHandle(h);
++        g_free(wpath);
++        errno = EISDIR;
++        return -1;
++    }
++    g_free(wpath);
++    fd = _open_osfhandle((intptr_t)h, crt_flags);
++    if (fd == -1) {
++        CloseHandle(h);
++        errno = EMFILE;
++        return -1;
++    }
++    return fd;
++}
++
++ssize_t qemu_preadv(int fd, const struct iovec *iov, int iovcnt, off_t offset)
++{
++    HANDLE h = win32_fd_handle(fd);
++    ssize_t total = 0;
++    int i;
++
++    if (h == INVALID_HANDLE_VALUE) {
++        return -1;
++    }
++    for (i = 0; i < iovcnt; i++) {
++        unsigned char *buf = iov[i].iov_base;
++        size_t rem = iov[i].iov_len;
++
++        while (rem > 0) {
++            DWORD chunk = (DWORD)MIN(rem, 64U * 1024U * 1024U);
++            DWORD nread = 0;
++            uint64_t pos = (uint64_t)offset + (uint64_t)total;
++            OVERLAPPED ov;
++
++            memset(&ov, 0, sizeof(ov));
++            ov.Offset = (DWORD)(pos & 0xffffffffULL);
++            ov.OffsetHigh = (DWORD)(pos >> 32);
++            if (!ReadFile(h, buf, chunk, &nread, &ov)) {
++                DWORD err = GetLastError();
++                if (err == ERROR_HANDLE_EOF) {
++                    return total;
++                }
++                if (total > 0) {
++                    return total;
++                }
++                errno = win32_err_to_errno(err);
++                return -1;
++            }
++            if (nread == 0) {
++                return total;
++            }
++            buf += nread;
++            rem -= nread;
++            total += nread;
++            if (nread < chunk) {
++                return total;
++            }
++        }
++    }
++    return total;
++}
++
++ssize_t qemu_pwritev(int fd, const struct iovec *iov, int iovcnt, off_t offset)
++{
++    HANDLE h = win32_fd_handle(fd);
++    ssize_t total = 0;
++    int i;
++
++    if (h == INVALID_HANDLE_VALUE) {
++        return -1;
++    }
++    for (i = 0; i < iovcnt; i++) {
++        const unsigned char *buf = iov[i].iov_base;
++        size_t rem = iov[i].iov_len;
++
++        while (rem > 0) {
++            DWORD chunk = (DWORD)MIN(rem, 64U * 1024U * 1024U);
++            DWORD nwritten = 0;
++            uint64_t pos = (uint64_t)offset + (uint64_t)total;
++            OVERLAPPED ov;
++
++            memset(&ov, 0, sizeof(ov));
++            ov.Offset = (DWORD)(pos & 0xffffffffULL);
++            ov.OffsetHigh = (DWORD)(pos >> 32);
++            if (!WriteFile(h, buf, chunk, &nwritten, &ov)) {
++                if (total > 0) {
++                    return total;
++                }
++                errno = win32_err_to_errno(GetLastError());
++                return -1;
++            }
++            buf += nwritten;
++            rem -= nwritten;
++            total += nwritten;
++            if (nwritten < chunk) {
++                return total;
++            }
++        }
++    }
++    return total;
++}
++
++static int win32_load_dir(QemuWin32Dir *dir)
++{
++    NtQueryDirectoryFileFn nt_qdir = load_nt_query_dir();
++    HANDLE h = win32_fd_handle(dir->fd);
++    unsigned char buf[65536];
++    BOOLEAN restart = TRUE;
++
++    dir->count = 0;
++    dir->pos = 0;
++    if (!nt_qdir) {
++        errno = ENOTSUP;
++        return -1;
++    }
++    if (h == INVALID_HANDLE_VALUE) {
++        return -1;
++    }
++
++    for (;;) {
++        IO_STATUS_BLOCK iosb;
++        NTSTATUS st;
++        unsigned char *p;
++
++        memset(&iosb, 0, sizeof(iosb));
++        st = nt_qdir(h, NULL, NULL, NULL, &iosb, buf, sizeof(buf),
++                     FileIdBothDirectoryInformation, FALSE, NULL, restart);
++        restart = FALSE;
++        if (st == STATUS_NO_MORE_FILES) {
++            break;
++        }
++        if (st < 0) {
++            errno = EIO;
++            return -1;
++        }
++        p = buf;
++        for (;;) {
++            QemuFileIdBothDirInfo *info = (QemuFileIdBothDirInfo *)p;
++            char *name = wide_to_utf8_len(info->FileName,
++                                          info->FileNameLength / sizeof(WCHAR));
++            if (name && strlen(name) < sizeof(dir->entries[0].d_name)) {
++                struct qemu_dirent *ent;
++                if (dir->count == dir->cap) {
++                    dir->cap = dir->cap ? dir->cap * 2 : 64;
++                    dir->entries = g_renew(struct qemu_dirent,
++                                           dir->entries, dir->cap);
++                }
++                ent = &dir->entries[dir->count];
++                memset(ent, 0, sizeof(*ent));
++                ent->d_ino = (uint64_t)info->FileId.QuadPart;
++                ent->d_off = (off_t)(dir->count + 1);
++                if (info->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
++                    ent->d_type = DT_LNK;
++                } else if (info->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
++                    ent->d_type = DT_DIR;
++                } else {
++                    ent->d_type = DT_REG;
++                }
++                g_strlcpy(ent->d_name, name, sizeof(ent->d_name));
++                dir->count++;
++            }
++            g_free(name);
++            if (info->NextEntryOffset == 0) {
++                break;
++            }
++            p += info->NextEntryOffset;
++        }
++    }
++    return 0;
++}
++
++QemuWin32Dir *qemu_win32_fdopendir(int fd)
++{
++    QemuWin32Dir *dir = g_new0(QemuWin32Dir, 1);
++
++    dir->fd = fd;
++    if (win32_load_dir(dir) < 0) {
++        g_free(dir->entries);
++        g_free(dir);
++        return NULL;
++    }
++    return dir;
++}
++
++int qemu_win32_closedir(QemuWin32Dir *dir)
++{
++    int ret;
++
++    if (!dir) {
++        errno = EBADF;
++        return -1;
++    }
++    ret = close(dir->fd);
++    g_free(dir->entries);
++    g_free(dir);
++    return ret;
++}
++
++struct qemu_dirent *qemu_win32_readdir(QemuWin32Dir *dir)
++{
++    if (!dir || dir->pos >= dir->count) {
++        return NULL;
++    }
++    return &dir->entries[dir->pos++];
++}
++
++void qemu_win32_rewinddir(QemuWin32Dir *dir)
++{
++    if (!dir) {
++        return;
++    }
++    win32_load_dir(dir);
++}
++
++off_t qemu_win32_telldir(QemuWin32Dir *dir)
++{
++    return dir ? (off_t)dir->pos : -1;
++}
++
++void qemu_win32_seekdir(QemuWin32Dir *dir, off_t off)
++{
++    if (!dir) {
++        return;
++    }
++    if (off <= 0) {
++        dir->pos = 0;
++    } else if ((size_t)off >= dir->count) {
++        dir->pos = dir->count;
++    } else {
++        dir->pos = (size_t)off;
++    }
++}
++
++int qemu_win32_dirfd(QemuWin32Dir *dir)
++{
++    return dir ? dir->fd : -1;
++}
++
++int qemu_win32_mkdirat(int dirfd, const char *name, mode_t mode)
++{
++    bool is_dot = false;
++    WCHAR *wpath = win32_resolve_at(dirfd, name, &is_dot);
++
++    if (!wpath) {
++        return -1;
++    }
++    if (is_dot) {
++        g_free(wpath);
++        errno = EEXIST;
++        return -1;
++    }
++    if (!CreateDirectoryW(wpath, NULL)) {
++        errno = win32_err_to_errno(GetLastError());
++        g_free(wpath);
++        return -1;
++    }
++    g_free(wpath);
++    return 0;
++}
++
++static int win32_unlink_handle(HANDLE h, bool is_dir)
++{
++    QemuFileDispositionInfoEx disp;
++    FILE_DISPOSITION_INFO old_disp;
++
++    disp.Flags = FILE_DISPOSITION_FLAG_DELETE |
++                 FILE_DISPOSITION_FLAG_POSIX_SEMANTICS;
++    if (SetFileInformationByHandle(h, FileDispositionInfoEx,
++                                   &disp, sizeof(disp))) {
++        return 0;
++    }
++    old_disp.DeleteFile = TRUE;
++    if (SetFileInformationByHandle(h, FileDispositionInfo,
++                                   &old_disp, sizeof(old_disp))) {
++        return 0;
++    }
++    errno = win32_err_to_errno(GetLastError());
++    return -1;
++}
++
++int qemu_win32_unlinkat(int dirfd, const char *name, int flags)
++{
++    bool is_dot = false;
++    WCHAR *wpath = win32_resolve_at(dirfd, name, &is_dot);
++    BY_HANDLE_FILE_INFORMATION bhfi;
++    HANDLE h;
++    bool is_dir, is_reparse;
++    int ret;
++
++    if (!wpath) {
++        return -1;
++    }
++    if (is_dot) {
++        g_free(wpath);
++        errno = EINVAL;
++        return -1;
++    }
++    {
++        WIN32_FILE_ATTRIBUTE_DATA fad;
++        if (GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad) &&
++            !(fad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
++            (fad.dwFileAttributes & FILE_ATTRIBUTE_READONLY)) {
++            SetFileAttributesW(wpath, fad.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
++        }
++    }
++    h = CreateFileW(wpath, DELETE | FILE_READ_ATTRIBUTES,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    NULL, OPEN_EXISTING,
++                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++                    NULL);
++    if (h == INVALID_HANDLE_VALUE) {
++        errno = win32_err_to_errno(GetLastError());
++        g_free(wpath);
++        return -1;
++    }
++    if (!GetFileInformationByHandle(h, &bhfi)) {
++        errno = win32_err_to_errno(GetLastError());
++        CloseHandle(h);
++        g_free(wpath);
++        return -1;
++    }
++    is_dir = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
++    is_reparse = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
++
++    if (flags & AT_REMOVEDIR) {
++        if (!is_dir || is_reparse) {
++            CloseHandle(h);
++            g_free(wpath);
++            errno = ENOTDIR;
++            return -1;
++        }
++        ret = win32_unlink_handle(h, true);
++        CloseHandle(h);
++        if (ret < 0 && !RemoveDirectoryW(wpath)) {
++            errno = win32_err_to_errno(GetLastError());
++            g_free(wpath);
++            return -1;
++        }
++        g_free(wpath);
++        return 0;
++    }
++
++    if (is_dir && !is_reparse) {
++        CloseHandle(h);
++        g_free(wpath);
++        errno = EISDIR;
++        return -1;
++    }
++    if (is_dir && is_reparse) {
++        /* Remove directory symlink or junction itself without recursing. */
++        CloseHandle(h);
++        if (!RemoveDirectoryW(wpath)) {
++            errno = win32_err_to_errno(GetLastError());
++            g_free(wpath);
++            return -1;
++        }
++        g_free(wpath);
++        return 0;
++    }
++    ret = win32_unlink_handle(h, false);
++    CloseHandle(h);
++    if (ret < 0 && !DeleteFileW(wpath)) {
++        errno = win32_err_to_errno(GetLastError());
++        g_free(wpath);
++        return -1;
++    }
++    g_free(wpath);
++    return 0;
++}
++
++int qemu_win32_renameat(int odirfd, const char *oname,
++                        int ndirfd, const char *nname)
++{
++    bool odot = false, ndot = false;
++    WCHAR *src = win32_resolve_at(odirfd, oname, &odot);
++    WCHAR *dst = NULL;
++    HANDLE h = INVALID_HANDLE_VALUE;
++    size_t dst_bytes, info_size;
++    QemuFileRenameInfoEx *rinfo;
++    int ret = -1;
++
++    if (!src) {
++        return -1;
++    }
++    if (odot) {
++        errno = EINVAL;
++        goto out;
++    }
++    dst = win32_resolve_at(ndirfd, nname, &ndot);
++    if (!dst) {
++        goto out;
++    }
++    if (ndot) {
++        errno = EINVAL;
++        goto out;
++    }
++    {
++        WIN32_FILE_ATTRIBUTE_DATA fad;
++        if (GetFileAttributesExW(dst, GetFileExInfoStandard, &fad) &&
++            !(fad.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
++            (fad.dwFileAttributes & FILE_ATTRIBUTE_READONLY)) {
++            SetFileAttributesW(dst, fad.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
++        }
++    }
++
++    h = CreateFileW(src, DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    NULL, OPEN_EXISTING,
++                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++                    NULL);
++    if (h != INVALID_HANDLE_VALUE) {
++        dst_bytes = wcslen(dst) * sizeof(WCHAR);
++        info_size = offsetof(QemuFileRenameInfoEx, FileName) + dst_bytes + sizeof(WCHAR);
++        rinfo = g_malloc0(info_size);
++        rinfo->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS |
++                       FILE_RENAME_FLAG_POSIX_SEMANTICS;
++        rinfo->RootDirectory = NULL;
++        rinfo->FileNameLength = (ULONG)dst_bytes;
++        memcpy(rinfo->FileName, dst, dst_bytes);
++        if (SetFileInformationByHandle(h, FileRenameInfoEx,
++                                       rinfo, (DWORD)info_size)) {
++            g_free(rinfo);
++            CloseHandle(h);
++            ret = 0;
++            goto out;
++        }
++        g_free(rinfo);
++        CloseHandle(h);
++    }
++
++    if (!MoveFileExW(src, dst, MOVEFILE_REPLACE_EXISTING)) {
++        errno = win32_err_to_errno(GetLastError());
++        goto out;
++    }
++    ret = 0;
++
++out:
++    g_free(dst);
++    g_free(src);
++    return ret;
++}
++
++static int win32_set_times_handle(HANDLE h, const struct timespec *times)
++{
++    FILETIME atime, mtime, *pa = NULL, *pm = NULL;
++    FILETIME now;
++
++    GetSystemTimeAsFileTime(&now);
++    if (!times) {
++        pa = &now;
++        pm = &now;
++    } else {
++        if (times[0].tv_nsec == UTIME_NOW) {
++            pa = &now;
++        } else if (times[0].tv_nsec != UTIME_OMIT) {
++            timespec_to_filetime(&times[0], &atime);
++            pa = &atime;
++        }
++        if (times[1].tv_nsec == UTIME_NOW) {
++            pm = &now;
++        } else if (times[1].tv_nsec != UTIME_OMIT) {
++            timespec_to_filetime(&times[1], &mtime);
++            pm = &mtime;
++        }
++    }
++    if (!pa && !pm) {
++        return 0;
++    }
++    if (!SetFileTime(h, NULL, pa, pm)) {
++        errno = win32_err_to_errno(GetLastError());
++        return -1;
++    }
++    return 0;
++}
++
++int qemu_win32_futimens(int fd, const struct timespec *times)
++{
++    HANDLE h = win32_fd_handle(fd);
++
++    if (h == INVALID_HANDLE_VALUE) {
++        return -1;
++    }
++    return win32_set_times_handle(h, times);
++}
++
++int qemu_win32_utimensat(int dirfd, const char *name,
++                         const struct timespec *times, int flags)
++{
++    bool is_dot = false;
++    WCHAR *wpath = win32_resolve_at(dirfd, name, &is_dot);
++    DWORD attr = FILE_FLAG_BACKUP_SEMANTICS;
++    HANDLE h;
++    int ret;
++
++    if (!wpath) {
++        return -1;
++    }
++    if ((flags & AT_SYMLINK_NOFOLLOW) && !is_dot) {
++        attr |= FILE_FLAG_OPEN_REPARSE_POINT;
++    }
++    h = CreateFileW(wpath, FILE_WRITE_ATTRIBUTES,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    NULL, OPEN_EXISTING, attr, NULL);
++    g_free(wpath);
++    if (h == INVALID_HANDLE_VALUE) {
++        errno = win32_err_to_errno(GetLastError());
++        return -1;
++    }
++    ret = win32_set_times_handle(h, times);
++    CloseHandle(h);
++    return ret;
++}
++
++int qemu_ftruncate_9p(int fd, off_t size)
++{
++    HANDLE h = win32_fd_handle(fd);
++    FILE_END_OF_FILE_INFO eof;
++
++    if (h == INVALID_HANDLE_VALUE) {
++        return -1;
++    }
++    eof.EndOfFile.QuadPart = size;
++    if (!SetFileInformationByHandle(h, FileEndOfFileInfo, &eof, sizeof(eof))) {
++        errno = win32_err_to_errno(GetLastError());
++        return -1;
++    }
++    return 0;
++}
++
++int qemu_fstatfs(int fd, struct statfs *stbuf)
++{
++    HANDLE h = win32_fd_handle(fd);
++    WCHAR *wpath;
++    ULARGE_INTEGER avail, total, free_bytes;
++
++    if (h == INVALID_HANDLE_VALUE) {
++        return -1;
++    }
++    wpath = win32_handle_path(h);
++    if (!wpath) {
++        return -1;
++    }
++    if (!GetDiskFreeSpaceExW(wpath, &avail, &total, &free_bytes)) {
++        errno = win32_err_to_errno(GetLastError());
++        g_free(wpath);
++        return -1;
++    }
++    g_free(wpath);
++    memset(stbuf, 0, sizeof(*stbuf));
++    stbuf->f_type = NTFS_SB_MAGIC;
++    stbuf->f_bsize = 4096;
++    stbuf->f_blocks = total.QuadPart / 4096ULL;
++    stbuf->f_bfree = free_bytes.QuadPart / 4096ULL;
++    stbuf->f_bavail = avail.QuadPart / 4096ULL;
++    stbuf->f_files = 100000000ULL;
++    stbuf->f_ffree = 100000000ULL;
++    stbuf->f_namelen = NAME_MAX;
++    return 0;
++}
++
++ssize_t readlinkat(int dirfd, const char *name, char *buf, size_t bufsz)
++{
++    bool is_dot = false;
++    WCHAR *wpath = win32_resolve_at(dirfd, name, &is_dot);
++    HANDLE h;
++    int ret;
++
++    if (!wpath) {
++        return -1;
++    }
++    if (is_dot) {
++        g_free(wpath);
++        errno = EINVAL;
++        return -1;
++    }
++    h = CreateFileW(wpath, FILE_READ_ATTRIBUTES,
++                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                    NULL, OPEN_EXISTING,
++                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++                    NULL);
++    g_free(wpath);
++    if (h == INVALID_HANDLE_VALUE) {
++        errno = win32_err_to_errno(GetLastError());
++        return -1;
++    }
++    ret = win32_read_reparse_target(h, buf, bufsz, NULL);
++    CloseHandle(h);
++    return ret;
++}
++
++int symlinkat(const char *target, int dirfd, const char *linkpath)
++{
++    bool is_dot = false;
++    WCHAR *wlink, *wtgt;
++    char *norm;
++    size_t i;
++    DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
++    struct qemu_stat st;
++
++    if (!target || !target[0] || target[0] == '/' || target[0] == '\\' ||
++        (g_ascii_isalpha(target[0]) && target[1] == ':')) {
++        errno = EACCES;
++        return -1;
++    }
++    wlink = win32_resolve_at(dirfd, linkpath, &is_dot);
++    if (!wlink) {
++        return -1;
++    }
++    if (is_dot) {
++        g_free(wlink);
++        errno = EINVAL;
++        return -1;
++    }
++    norm = g_strdup(target);
++    for (i = 0; norm[i]; i++) {
++        if (norm[i] == '/') {
++            norm[i] = '\\';
++        }
++    }
++    if (!strchr(target, '/') && !strchr(target, '\\') &&
++        qemu_win32_fstatat(dirfd, target, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
++        S_ISDIR(st.st_mode)) {
++        flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
++    }
++    wtgt = utf8_to_wide(norm);
++    g_free(norm);
++    if (!wtgt) {
++        g_free(wlink);
++        return -1;
++    }
++    if (!CreateSymbolicLinkW(wlink, wtgt, flags)) {
++        errno = win32_err_to_errno(GetLastError());
++        g_free(wtgt);
++        g_free(wlink);
++        return -1;
++    }
++    g_free(wtgt);
++    g_free(wlink);
++    return 0;
++}
++
++int linkat(int olddirfd, const char *oldpath,
++           int newdirfd, const char *newpath, int flags)
++{
++    bool odot = false, ndot = false;
++    WCHAR *src = win32_resolve_at(olddirfd, oldpath, &odot);
++    WCHAR *dst = NULL;
++
++    if (!src) {
++        return -1;
++    }
++    if (odot) {
++        g_free(src);
++        errno = EPERM;
++        return -1;
++    }
++    dst = win32_resolve_at(newdirfd, newpath, &ndot);
++    if (!dst) {
++        g_free(src);
++        return -1;
++    }
++    if (ndot) {
++        g_free(dst);
++        g_free(src);
++        errno = EEXIST;
++        return -1;
++    }
++    if (!CreateHardLinkW(dst, src, NULL)) {
++        errno = win32_err_to_errno(GetLastError());
++        g_free(dst);
++        g_free(src);
++        return -1;
++    }
++    g_free(dst);
++    g_free(src);
++    return 0;
++}
++
++int fchmod(int fd, mode_t mode)
++{
++    HANDLE h = win32_fd_handle(fd);
++    HANDLE wh = INVALID_HANDLE_VALUE;
++    FILE_BASIC_INFO fbi;
++    DWORD new_attrs;
++
++    if (h == INVALID_HANDLE_VALUE) {
++        return -1;
++    }
++    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &fbi, sizeof(fbi))) {
++        errno = win32_err_to_errno(GetLastError());
++        return -1;
++    }
++    new_attrs = fbi.FileAttributes;
++    if (mode & 0222) {
++        new_attrs &= ~FILE_ATTRIBUTE_READONLY;
++    } else {
++        new_attrs |= FILE_ATTRIBUTE_READONLY;
++    }
++    if (new_attrs == fbi.FileAttributes) {
++        return 0;
++    }
++    fbi.FileAttributes = new_attrs;
++    if (SetFileInformationByHandle(h, FileBasicInfo, &fbi, sizeof(fbi))) {
++        return 0;
++    }
++    if (GetLastError() == ERROR_ACCESS_DENIED) {
++        WCHAR *wpath = win32_handle_path(h);
++        if (wpath) {
++            wh = CreateFileW(wpath, FILE_WRITE_ATTRIBUTES,
++                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                             NULL, OPEN_EXISTING,
++                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
++                             NULL);
++            g_free(wpath);
++            if (wh != INVALID_HANDLE_VALUE) {
++                BOOL ok = SetFileInformationByHandle(wh, FileBasicInfo,
++                                                     &fbi, sizeof(fbi));
++                DWORD err = ok ? 0 : GetLastError();
++                CloseHandle(wh);
++                if (ok) {
++                    return 0;
++                }
++                errno = win32_err_to_errno(err);
++                return -1;
++            }
++        }
++    }
++    errno = win32_err_to_errno(GetLastError());
++    return -1;
++}
++
++int fchownat(int dirfd, const char *name, uid_t uid, gid_t gid, int flags)
++{
++    errno = EPERM;
++    return -1;
++}
++
++int qemu_mknodat(int dirfd, const char *filename, mode_t mode, dev_t dev)
++{
++    if (S_ISREG(mode) || !(mode & S_IFMT)) {
++        int fd = openat_file(dirfd, filename, O_CREAT | O_EXCL | O_WRONLY, mode);
++        if (fd == -1) {
++            return -1;
++        }
++        close(fd);
++        return 0;
++    }
++    errno = EPERM;
++    return -1;
++}
++
++ssize_t fgetxattrat_nofollow(int dirfd, const char *path, const char *name,
++                             void *value, size_t size)
++{
++    errno = ENOTSUP;
++    return -1;
++}
++
++int fsetxattrat_nofollow(int dirfd, const char *path, const char *name,
++                         void *value, size_t size, int flags)
++{
++    errno = ENOTSUP;
++    return -1;
++}
++
++ssize_t flistxattrat_nofollow(int dirfd, const char *filename,
++                              char *list, size_t size)
++{
++    errno = ENOTSUP;
++    return -1;
++}
++
++ssize_t fremovexattrat_nofollow(int dirfd, const char *filename,
++                                const char *name)
++{
++    errno = ENOTSUP;
++    return -1;
++}

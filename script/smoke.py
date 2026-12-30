@@ -228,8 +228,9 @@ def start_test(m, tree, work, accel, cluster):
     if m["declares"]["virtio_9p"] and not cluster:
         share = os.path.join(d, "share")
         os.makedirs(share)
+        share_opt = share.replace(",", ",,")
         args += ["-device", "pcie-root-port,id=rp-share,bus=pcie.0,addr=0x10,chassis=128",
-                 "-fsdev", f"local,id=fs0,path={share},security_model=none,readonly=off",
+                 "-fsdev", f"local,id=fs0,path={share_opt},security_model=none,readonly=off",
                  "-device", "virtio-9p-pci-non-transitional,id=fs0,fsdev=fs0,mount_tag=share,bus=rp-share"]
     args += ["-S"]
 
