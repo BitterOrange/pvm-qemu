@@ -12,9 +12,18 @@ tag=${1:?usage: darwin-build.sh <tag> <upstream-dir> <out-dir>}
 upstream=${2:?}
 out=${3:?}
 load_release "$tag"
+# Refresh Homebrew's JSON formula index first so packages match current
+# upstream tarballs (e.g. runner images cache older formulae whose GitLab
+# archives were re-encoded), then keep subsequent brew calls from
+# auto-updating mid-run.
+brew update --quiet
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
 
 brew install --quiet gnupg ninja pkgconf glib pixman libslirp dtc python-setuptools
+mapfile -t outdated < <(brew outdated --quiet dtc gettext glib libslirp pcre2 pixman zstd)
+if [ "${#outdated[@]}" -gt 0 ]; then
+  brew upgrade --quiet "${outdated[@]}"
+fi
 brew list --versions | sort > "$out/build-packages.txt"
 
 src=$("$PVMQ_ROOT/script/prepare-source.sh" "$tag" "$upstream" "$out/src")
